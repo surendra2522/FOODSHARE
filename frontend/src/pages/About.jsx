@@ -139,7 +139,7 @@ export default function About() {
             <div className="flex flex-col items-center gap-3 p-6 bg-slate-800/50 rounded-2xl border border-slate-700">
               <Database size={32} className="text-emerald-500" />
               <span className="font-bold">Database</span>
-              <span className="text-xs text-slate-400 text-center">MongoDB <br/> Mongoose</span>
+              <span className="text-xs text-slate-400 text-center">Firebase <br/> Cloud Firestore</span>
             </div>
             <div className="flex flex-col items-center gap-3 p-6 bg-slate-800/50 rounded-2xl border border-slate-700">
               <Globe size={32} className="text-indigo-400" />
@@ -175,7 +175,7 @@ export default function About() {
                    <span className="block font-bold text-blue-800 text-sm">AI Engine</span>
                 </div>
                 <div className="bg-orange-50 border border-orange-200 p-4 rounded-2xl text-center">
-                   <span className="block font-bold text-orange-800 text-sm">MongoDB Cluster</span>
+                   <span className="block font-bold text-orange-800 text-sm">Cloud Firestore</span>
                 </div>
               </div>
 

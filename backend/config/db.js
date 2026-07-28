@@ -1,14 +1,13 @@
-import mongoose from 'mongoose';
+import { initializeApp, getApps } from 'firebase-admin/app';
+import { getFirestore } from 'firebase-admin/firestore';
 
-const connectDB = async () => {
-  try {
-    const conn = await mongoose.connect(process.env.MONGO_URI);
-    console.log(`MongoDB Connected: ${conn.connection.host}`);
-  } catch (error) {
-    console.error(`MongoDB Connection Error: ${error.message}`);
-    console.warn('Backend is running, but database connection is unavailable. Check MongoDB service status.');
-    // Do not terminate process immediately so the server can still start and serve requests with fallback mock behaviors if needed
-  }
-};
+// Initialize Firebase Admin SDK
+if (!getApps().length) {
+  initializeApp({
+    projectId: process.env.FIREBASE_PROJECT_ID || 'foodshare-ai-production'
+  });
+  console.log('[FIREBASE ADMIN] Initialized Cloud Firestore engine successfully.');
+}
 
-export default connectDB;
+export const db = getFirestore();
+export default db;

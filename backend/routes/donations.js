@@ -6,30 +6,67 @@ import { getGlobalStats, getPersonalStats } from '../services/analyticsService.j
 
 const router = express.Router();
 
+// Helper to normalize status values to standardized enum
+const normalizeStatus = (rawStatus) => {
+  if (!rawStatus) return 'Pending';
+  const s = String(rawStatus).trim();
+  if (['available', 'Pending', 'Posted', 'AI Verified'].includes(s)) return 'Pending';
+  if (['claimed', 'Accepted', 'NGO Accepted', 'Picked Up', 'In Transit'].includes(s)) return 'Accepted';
+  if (['completed', 'Completed', 'Delivered'].includes(s)) return 'Completed';
+  if (['expired', 'Cancelled', 'rejected'].includes(s)) return 'Cancelled';
+  return s;
+};
+
 // @desc    Get all active donations
 // @route   GET /api/donations
 // @access  Private
 router.get('/', protect, async (req, res) => {
   try {
-    let donations;
+    const rawDonations = await Donation.find();
+    let donations = [];
+
     if (req.user.role === 'donor') {
-      donations = await Donation.find()
-        .populate('donor', 'name address')
-        .sort({ createdAt: -1 });
+      donations = rawDonations.filter(d => d.donorId === req.user.id || d.donor === req.user.id);
     } else {
-      // Charities see available ones or ones they claimed
-      donations = await Donation.find({
-        $or: [
-          { status: 'available' },
-          { claimedBy: req.user.id },
-        ],
-      })
-        .populate('donor', 'name address')
-        .sort({ createdAt: -1 });
+      // NGO/Charity sees Pending/available donations OR donations they claimed/accepted
+      donations = rawDonations.filter(d => {
+        const norm = normalizeStatus(d.status);
+        return norm === 'Pending' || d.claimedBy === req.user.id;
+      });
     }
-    res.json(donations);
+
+    const parseSafeDate = (val) => {
+      if (!val) return null;
+      if (typeof val?.toDate === 'function') return val.toDate();
+      if (val instanceof Date) return val;
+      if (typeof val === 'object' && typeof val.seconds === 'number') return new Date(val.seconds * 1000);
+      const dt = new Date(val);
+      return !isNaN(dt.getTime()) ? dt : null;
+    };
+
+    // Sort by createdAt descending using JavaScript
+    donations.sort((a, b) => {
+      const dateA = parseSafeDate(a.createdAt)?.getTime() || 0;
+      const dateB = parseSafeDate(b.createdAt)?.getTime() || 0;
+      return dateB - dateA;
+    });
+
+    // Ensure donor object exists for frontend compatibility without populate()
+    const formatted = donations.map(d => ({
+      ...d,
+      _id: d.id || d._id,
+      status: normalizeStatus(d.status),
+      donor: {
+        _id: d.donorId || d.donor || '',
+        name: d.donorName || 'Local Donor',
+        address: d.pickupAddress || '',
+      }
+    }));
+
+    return res.json(formatted);
   } catch (error) {
-    res.status(500).json({ message: 'Server database fetch error', error: error.message });
+    console.error('Error fetching donations:', error);
+    return res.status(500).json({ success: false, message: 'Server database fetch error', error: error.message });
   }
 });
 
@@ -49,46 +86,77 @@ router.post('/', protect, authorize('donor'), async (req, res) => {
 
   try {
     if (!title || !title.trim()) {
-      return res.status(400).json({ message: 'Title is required.' });
+      return res.status(400).json({ success: false, message: 'Title is required.' });
     }
 
     const numericQty = parseFloat(quantity);
     if (isNaN(numericQty) || numericQty <= 0) {
-      return res.status(400).json({ message: 'Quantity must be a positive number.' });
+      return res.status(400).json({ success: false, message: 'Quantity must be a positive number.' });
     }
 
     if (expiryTime && new Date(expiryTime) <= new Date()) {
-      return res.status(400).json({ message: 'Expiry time must be in the future.' });
+      return res.status(400).json({ success: false, message: 'Expiry time must be in the future.' });
     }
 
     // Validation to prevent quantity anomalies
     if (predictedSurplus && quantity) {
       const p = parseFloat(predictedSurplus);
-      const q = parseFloat(quantity.match(/(\d+(\.\d+)?)/)?.[0] || 0);
+      const q = parseFloat(String(quantity).match(/(\d+(\.\d+)?)/)?.[0] || 0);
       if (!isNaN(p) && !isNaN(q) && q > p) {
-        return res.status(400).json({ message: 'Quantity cannot exceed predicted surplus or food prepared.' });
+        return res.status(400).json({ success: false, message: 'Quantity cannot exceed predicted surplus or food prepared.' });
       }
       if (!isNaN(p) && p < 0) {
-        return res.status(400).json({ message: 'Predicted surplus cannot be negative.' });
+        return res.status(400).json({ success: false, message: 'Predicted surplus cannot be negative.' });
       }
     }
 
-    const donation = await Donation.create({
-      title,
-      description,
-      foodType: foodType ? foodType.toLowerCase().trim() : foodType,
-      quantity,
-      predictedSurplus,
-      expiryTime,
+    const nowIso = new Date().toISOString();
+    const rawDonationData = {
+      title: title.trim(),
+      description: description || '',
+      foodType: foodType ? foodType.toLowerCase().trim() : 'produce',
+      quantity: String(quantity),
+      predictedSurplus: predictedSurplus ? String(predictedSurplus) : '',
       pickupAddress: resolvedAddress,
-      latitude,
-      longitude,
-      donor: req.user.id,
+      latitude: latitude ? Number(latitude) : 17.4129,
+      longitude: longitude ? Number(longitude) : 78.4452,
+      expiryTime: expiryTime ? new Date(expiryTime).toISOString() : new Date(Date.now() + 12 * 60 * 60 * 1000).toISOString(),
+      createdAt: nowIso,
+      updatedAt: nowIso,
+      status: 'Pending',
+      donorId: req.user?.id || req.user?._id || '',
+      donorName: req.user?.name || 'Donor',
+      donorEmail: req.user?.email || '',
+      claimedBy: null,
+      assignedNgoId: null,
+      completedAt: null,
+      imageUrl: req.body?.imageUrl || '',
+      donor: req.user?.id || req.user?._id || '',
+    };
+
+    // Sanitize to remove any undefined fields before Firestore write
+    const donationData = {};
+    Object.keys(rawDonationData).forEach(key => {
+      if (rawDonationData[key] !== undefined) {
+        donationData[key] = rawDonationData[key];
+      }
     });
 
-    res.status(201).json({ success: true, donation });
+    const donation = await Donation.create(donationData);
+    const result = {
+      ...donation,
+      _id: donation.id,
+      donor: {
+        _id: req.user?.id || req.user?._id || '',
+        name: req.user?.name || 'Donor',
+        address: resolvedAddress,
+      }
+    };
+
+    return res.status(201).json({ success: true, donation: result });
   } catch (error) {
-    res.status(500).json({ message: 'Server database write error', error: error.message });
+    console.error('Error creating donation:', error);
+    return res.status(500).json({ success: false, message: 'Server database write error', error: error.message });
   }
 });
 
@@ -98,20 +166,47 @@ router.post('/', protect, authorize('donor'), async (req, res) => {
 router.get('/stats/weekly', protect, async (req, res) => {
   try {
     const weekAgo = new Date(Date.now() - 7 * 24 * 60 * 60 * 1000);
-    const weeklyDonations = await Donation.countDocuments({ createdAt: { $gte: weekAgo } });
-    const weeklySuccessful = await Donation.countDocuments({
-      createdAt: { $gte: weekAgo },
-      status: { $in: ['claimed', 'completed', 'Delivered'] }
-    });
+    const allDonations = await Donation.find();
+
+    const extractId = (val) => {
+      if (!val) return '';
+      if (typeof val === 'string') return val;
+      if (typeof val === 'object') return val._id || val.id || val.uid || '';
+      return String(val);
+    };
+
+    const userId = extractId(req.user?.id || req.user?._id);
+    const userRole = req.user?.role;
+
+    let userDonations = allDonations;
+    if (userRole === 'donor') {
+      userDonations = allDonations.filter(d => {
+        const dId = extractId(d.donorId) || extractId(d.donor);
+        return dId === userId;
+      });
+    } else if (userRole === 'charity' || userRole === 'ngo') {
+      userDonations = allDonations.filter(d => {
+        const ngoId = extractId(d.assignedNgoId) || extractId(d.claimedBy);
+        return ngoId === userId;
+      });
+    }
+
+    const weeklyDonationsList = userDonations.filter(d => new Date(d.createdAt || 0) >= weekAgo);
+    const weeklyDonations = weeklyDonationsList.length;
+
+    const weeklySuccessful = weeklyDonationsList.filter(d => {
+      const norm = normalizeStatus(d.status);
+      return norm === 'Accepted' || norm === 'Completed';
+    }).length;
+
     const efficiency = weeklyDonations > 0 ? Math.round((weeklySuccessful / weeklyDonations) * 100) : 0;
     
     // Transparent AI-Assisted Prediction Logic based on real data
     const baseConfidence = 70;
     const aiConfidence = weeklyDonations > 0 ? Math.min(99, baseConfidence + (efficiency * 0.2) + (weeklySuccessful * 0.5)) : 0;
-    
     const avgPickupTimeMinutes = Math.max(10, 45 - (efficiency * 0.3));
 
-    res.json({
+    return res.json({
       weeklyDonations,
       weeklySuccessful,
       efficiency,
@@ -121,49 +216,65 @@ router.get('/stats/weekly', protect, async (req, res) => {
       successProbability: Math.min(99, efficiency + (weeklySuccessful > 5 ? 10 : 0))
     });
   } catch (error) {
-    res.status(500).json({ message: 'Weekly stats error', error: error.message });
+    console.error('Error fetching weekly stats:', error);
+    return res.status(500).json({ success: false, message: 'Weekly stats error', error: error.message });
   }
 });
 
 // @desc    Get dashboard metrics & impact statistics (Personal)
 // @route   GET /api/donations/stats
 // @access  Private
-// NOTE: Must be defined before /:id to avoid route collision
 router.get('/stats', protect, async (req, res) => {
   try {
     const personalStats = await getPersonalStats(req.user.id, req.user.role);
-    res.json(personalStats);
+    return res.json(personalStats);
   } catch (error) {
-    res.status(500).json({ message: 'Server stats calculation error', error: error.message });
+    console.error('Error fetching personal stats:', error);
+    return res.status(500).json({ success: false, message: 'Server stats calculation error', error: error.message });
   }
 });
 
 // @desc    Get public analytics & impact stats
 // @route   GET /api/donations/public-stats
 // @access  Public
-// NOTE: Must be defined before /:id to avoid route collision
 router.get('/public-stats', async (req, res) => {
   try {
     const globalStats = await getGlobalStats();
-
-    const now = new Date();
-    let efficiencyDays = [];
     const donations = await Donation.find();
+    const now = new Date();
+
+    let efficiencyDays = [];
     for (let i = 6; i >= 0; i--) {
       const dStart = new Date(now.getFullYear(), now.getMonth(), now.getDate() - i);
       const dEnd = new Date(now.getFullYear(), now.getMonth(), now.getDate() - i + 1);
-      const dayDonations = donations.filter(d => new Date(d.createdAt) >= dStart && new Date(d.createdAt) < dEnd);
-      const dayClaimed = dayDonations.filter(d => ['claimed', 'completed', 'Delivered'].includes(d.status));
+      const dayDonations = donations.filter(d => {
+        const dt = new Date(d.createdAt || 0);
+        return dt >= dStart && dt < dEnd;
+      });
+      const dayClaimed = dayDonations.filter(d => {
+        const norm = normalizeStatus(d.status);
+        return norm === 'Accepted' || norm === 'Completed';
+      });
       const eff = dayDonations.length > 0 ? Math.round((dayClaimed.length / dayDonations.length) * 100) : 0;
       efficiencyDays.push(eff);
     }
 
-    const liveFeed = await Donation.find({ status: 'available' })
-      .populate('donor', 'name organization address')
-      .sort({ createdAt: -1 })
-      .limit(5);
+    // Filter available/Pending donations for liveFeed, sort desc, limit to 5 using slice
+    const liveFeed = donations
+      .filter(d => normalizeStatus(d.status) === 'Pending')
+      .sort((a, b) => new Date(b.createdAt || 0) - new Date(a.createdAt || 0))
+      .slice(0, 5)
+      .map(d => ({
+        ...d,
+        _id: d.id || d._id,
+        donor: {
+          name: d.donorName || 'Local Donor',
+          organization: d.donorName || 'Local Donor',
+          address: d.pickupAddress || ''
+        }
+      }));
 
-    res.json({
+    return res.json({
       totalMealsSaved: globalStats.totalMeals,
       redistributionRate: globalStats.redistributionRate,
       activePartners: globalStats.activePartners,
@@ -175,7 +286,8 @@ router.get('/public-stats', async (req, res) => {
       efficiencyDays,
     });
   } catch (error) {
-    res.status(500).json({ message: 'Server error computing public stats', error: error.message });
+    console.error('Error fetching public stats:', error);
+    return res.status(500).json({ success: false, message: 'Server error computing public stats', error: error.message });
   }
 });
 
@@ -187,20 +299,55 @@ router.put('/:id/claim', protect, authorize('charity'), async (req, res) => {
     const donation = await Donation.findById(req.params.id);
 
     if (!donation) {
-      return res.status(404).json({ message: 'Donation listing not found' });
+      return res.status(404).json({ success: false, message: 'Donation listing not found' });
     }
 
-    if (donation.status !== 'available') {
-      return res.status(400).json({ message: 'This food item has already been claimed' });
+    const currentStatus = normalizeStatus(donation.status);
+    if (currentStatus !== 'Pending') {
+      return res.status(400).json({ success: false, message: 'This food item has already been claimed' });
     }
 
-    donation.status = 'claimed';
-    donation.claimedBy = req.user.id;
-    await donation.save();
+    const nowIso = new Date().toISOString();
+    const updated = await Donation.findByIdAndUpdate(req.params.id, {
+      status: 'Accepted',
+      claimedBy: req.user.id,
+      updatedAt: nowIso
+    });
 
-    res.json({ success: true, donation });
+    const result = {
+      ...updated,
+      _id: updated.id,
+      status: 'Accepted',
+      claimedBy: req.user.id,
+    };
+
+    return res.json({ success: true, donation: result });
   } catch (error) {
-    res.status(500).json({ message: 'Server database update error', error: error.message });
+    console.error('Error claiming donation:', error);
+    return res.status(500).json({ success: false, message: 'Server database update error', error: error.message });
+  }
+});
+
+// @desc    Reject / release a claimed donation
+// @route   PUT /api/donations/:id/reject
+// @access  Private (Charity only)
+router.put('/:id/reject', protect, authorize('charity'), async (req, res) => {
+  try {
+    const donation = await Donation.findById(req.params.id);
+    if (!donation) {
+      return res.status(404).json({ success: false, message: 'Donation listing not found' });
+    }
+    const nowIso = new Date().toISOString();
+    const updated = await Donation.findByIdAndUpdate(req.params.id, {
+      status: 'Pending',
+      claimedBy: null,
+      assignedNgoId: null,
+      updatedAt: nowIso
+    });
+    return res.json({ success: true, message: 'Donation rejected and released back to feed' });
+  } catch (error) {
+    console.error('Error rejecting donation:', error);
+    return res.status(500).json({ success: false, message: 'Server database update error', error: error.message });
   }
 });
 
@@ -212,23 +359,39 @@ router.put('/:id/status', protect, async (req, res) => {
   try {
     const donation = await Donation.findById(req.params.id);
     if (!donation) {
-      return res.status(404).json({ message: 'Donation not found' });
+      return res.status(404).json({ success: false, message: 'Donation not found' });
     }
 
-    const isDonor = donation.donor.toString() === req.user.id;
-    const isClaimingCharity =
-      donation.claimedBy && donation.claimedBy.toString() === req.user.id;
+    const donorId = String(donation.donorId || donation.donor || '');
+    const claimedBy = String(donation.claimedBy || '');
+    const userId = String(req.user.id || '');
+
+    const isDonor = donorId === userId;
+    const isClaimingCharity = claimedBy === userId;
     const isAdmin = req.user.role === 'admin';
 
     if (!isDonor && !isClaimingCharity && !isAdmin) {
-      return res.status(403).json({ message: 'Not authorized to update this listing' });
+      return res.status(403).json({ success: false, message: 'Not authorized to update this listing' });
     }
 
-    donation.status = status;
-    await donation.save();
-    res.json({ success: true, donation });
+    const targetStatus = normalizeStatus(status);
+    const nowIso = new Date().toISOString();
+
+    const updated = await Donation.findByIdAndUpdate(req.params.id, {
+      status: targetStatus,
+      updatedAt: nowIso
+    });
+
+    const result = {
+      ...updated,
+      _id: updated.id,
+      status: targetStatus
+    };
+
+    return res.json({ success: true, donation: result });
   } catch (error) {
-    res.status(500).json({ message: 'Server database update error', error: error.message });
+    console.error('Error updating donation status:', error);
+    return res.status(500).json({ success: false, message: 'Server database update error', error: error.message });
   }
 });
 
@@ -239,21 +402,25 @@ router.delete('/:id', protect, async (req, res) => {
   try {
     const donation = await Donation.findById(req.params.id);
     if (!donation) {
-      return res.status(404).json({ message: 'Donation not found' });
+      return res.status(404).json({ success: false, message: 'Donation not found' });
     }
 
-    const isDonorOwner = donation.donor.toString() === req.user.id;
+    const donorId = String(donation.donorId || donation.donor || '');
+    const userId = String(req.user.id || '');
+    const isDonorOwner = donorId === userId;
     const isAdmin = req.user.role === 'admin';
 
     if (!isDonorOwner && !isAdmin) {
-      return res.status(403).json({ message: 'Not authorized to delete this donation' });
+      return res.status(403).json({ success: false, message: 'Not authorized to delete this donation' });
     }
 
     await Donation.findByIdAndDelete(req.params.id);
-    res.json({ success: true, message: 'Donation deleted successfully' });
+    return res.json({ success: true, message: 'Donation deleted successfully' });
   } catch (error) {
-    res.status(500).json({ message: 'Server error deleting donation', error: error.message });
+    console.error('Error deleting donation:', error);
+    return res.status(500).json({ success: false, message: 'Server error deleting donation', error: error.message });
   }
 });
 
 export default router;
+

@@ -1,7 +1,12 @@
 import React, { useState, useEffect, useCallback } from 'react';
+import GoogleMapExplorer from '../components/GoogleMapExplorer';
 import { useAuth } from '../context/AuthContext';
 import { useToast } from '../context/ToastContext';
 import api from '../utils/api';
+import { db } from '../lib/firebase';
+import { 
+  collection, onSnapshot, query, where, orderBy, doc, getDocs, updateDoc, serverTimestamp 
+} from 'firebase/firestore';
 import { 
   Package, Utensils, Award, CheckCircle2, MapPin, Clock, ArrowRight, 
   ShieldCheck, Flame, BellRing, Sparkles, Map, Search, 
@@ -78,7 +83,7 @@ function ChangeView({ center, zoom }) {
 }
 
 export default function NgoDashboard() {
-  const { user } = useAuth();
+  const { user, getUserDisplayName } = useAuth();
   const { addToast } = useToast();
   const [donations, setDonations] = useState([]);
   const [loading, setLoading] = useState(true);
@@ -107,25 +112,39 @@ export default function NgoDashboard() {
     localStorage.setItem('foodshare_local_statuses', JSON.stringify(updated));
   };
 
-  const [proofPhoto, setProofPhoto] = useState(null);
-  const [recipientName, setRecipientName] = useState('');
-  const [recipientSignature, setRecipientSignature] = useState('');
-  const [deliveryNotes, setDeliveryNotes] = useState('');
-  const [confirmChecked, setConfirmChecked] = useState(false);
   const [timeRemaining, setTimeRemaining] = useState('');
 
-  useEffect(() => {
-    setProofPhoto(null);
-    setRecipientName('');
-    setRecipientSignature('');
-    setDeliveryNotes('');
-    setConfirmChecked(false);
-  }, [selectedActiveMission]);
+  const selectedMissionId = selectedActiveMission?._id || selectedActiveMission?.id || '';
+  const selectedExpiryTime = selectedActiveMission?.expiryTime || '';
+
+  const parseSafeDate = (value) => {
+    if (!value) return null;
+    try {
+      let d = null;
+      if (typeof value?.toDate === 'function') {
+        d = value.toDate();
+      } else if (value instanceof Date) {
+        d = value;
+      } else if (typeof value === 'object' && typeof value.seconds === 'number') {
+        d = new Date(value.seconds * 1000);
+      } else if (typeof value === 'string' || typeof value === 'number') {
+        d = new Date(value);
+      }
+      return d && !isNaN(d.getTime()) ? d : null;
+    } catch (e) {
+      return null;
+    }
+  };
 
   useEffect(() => {
-    if (!selectedActiveMission) return;
+    if (!selectedExpiryTime) return;
     const updateTime = () => {
-      const diff = new Date(selectedActiveMission.expiryTime) - new Date();
+      const expDate = parseSafeDate(selectedExpiryTime);
+      if (!expDate) {
+        setTimeRemaining('--');
+        return;
+      }
+      const diff = expDate.getTime() - Date.now();
       if (diff <= 0) {
         setTimeRemaining('Expired');
         return;
@@ -137,10 +156,12 @@ export default function NgoDashboard() {
     updateTime();
     const interval = setInterval(updateTime, 1000);
     return () => clearInterval(interval);
-  }, [selectedActiveMission]);
+  }, [selectedExpiryTime]);
 
   const getTimeRemaining = (expiryStr) => {
-    const diff = new Date(expiryStr) - new Date();
+    const expDate = parseSafeDate(expiryStr);
+    if (!expDate) return '--';
+    const diff = expDate.getTime() - Date.now();
     if (diff <= 0) return 'Expired';
     const hours = Math.floor(diff / (1000 * 60 * 60));
     const mins = Math.floor((diff % (1000 * 60 * 60)) / (1000 * 60));
@@ -149,7 +170,9 @@ export default function NgoDashboard() {
   };
 
   const isUrgent = (expiryStr) => {
-    const diff = new Date(expiryStr) - new Date();
+    const expDate = parseSafeDate(expiryStr);
+    if (!expDate) return false;
+    const diff = expDate.getTime() - Date.now();
     return diff > 0 && diff < 3 * 3600 * 1000; // less than 3 hours
   };
 
@@ -158,61 +181,79 @@ export default function NgoDashboard() {
     return match ? Math.round(parseFloat(match[0])) : 0;
   };
 
-  const fetchData = useCallback(async () => {
+  // Real-time listener for donations collection
+  useEffect(() => {
     setLoading(true);
     setError('');
+    let unsub = () => {};
     try {
-      const [res, statsRes] = await Promise.all([
-        api.get('/donations'),
-        api.get('/donations/stats')
-      ]);
-      const all = res.data;
-      setDonations(all);
+      unsub = onSnapshot(collection(db, 'donations'), (snapshot) => {
+        const all = snapshot.docs.map((doc) => ({ id: doc.id, _id: doc.id, ...doc.data() }));
+        setDonations(all);
 
-      const available = all.filter(d => d.status === 'available');
+        const currentNgoId = user?.uid || user?.id || user?._id;
+        const available = all.filter((d) => ['available', 'Pending', 'pending', 'Posted', 'AI Verified'].includes(d.status));
+        const myNgoDonations = all.filter(d => {
+          const ngoId = d.assignedNgoId || d.claimedBy;
+          return String(ngoId) === String(currentNgoId) ||
+            (typeof ngoId === 'object' && String(ngoId?._id || ngoId?.id) === String(currentNgoId));
+        });
 
-      setStats({
-        meals: statsRes.data.totalMeals || 0,
-        active: statsRes.data.activeMissions || 0,
-        completed: statsRes.data.totalDonations - statsRes.data.activeMissions || 0,
-        nearby: available.length
+        setStats({
+          meals: myNgoDonations.reduce((acc, d) => {
+            const match = String(d.quantity || '').match(/(\d+(\.\d+)?)/);
+            return acc + (match ? parseFloat(match[0]) : 0);
+          }, 0),
+          active: myNgoDonations.filter((d) => ['claimed', 'Accepted', 'NGO Accepted', 'Picked Up', 'In Transit'].includes(d.status)).length,
+          completed: myNgoDonations.filter((d) => ['completed', 'Completed', 'Delivered'].includes(d.status)).length,
+          nearby: available.length,
+        });
+
+        setSelectedActiveMission(prev => {
+          if (!prev) return null;
+          const updated = all.find((d) => d._id === prev._id || d.id === prev.id);
+          return updated || prev;
+        });
+
+        setLoading(false);
+      }, (err) => {
+        console.error('Error listening to donations:', err);
+        setError('Unable to load listings. Database or backend connection issue.');
+        setLoading(false);
       });
-
-      // Keep selected active mission state synchronized with database changes
-      if (selectedActiveMission) {
-        const updated = all.find(d => d._id === selectedActiveMission._id);
-        if (updated) {
-          setSelectedActiveMission(updated);
-        }
-      }
     } catch (err) {
-      console.error('Error fetching dashboard listings', err);
-      setError('Unable to load listings. The database/backend connection is currently offline.');
-    } finally {
+      console.error('Snapshot setup error:', err);
+      setError('Failed to initialize database listener.');
       setLoading(false);
     }
-  }, [user, selectedActiveMission]);
-
-  useEffect(() => {
-    fetchData();
-  }, [fetchData]);
+    return () => unsub();
+  }, []);
 
   const claimMission = async (id) => {
     try {
       const res = await api.put(`/donations/${id}/claim`);
-      await fetchData();
-      addToast('Mission successfully claimed! View logistics details below.', 'success');
-      // Auto open claimed mission details view (Screenshot 3)
-      setSelectedActiveMission(res.data.donation || res.data);
+      addToast('Mission successfully accepted! View logistics details below.', 'success');
+      if (res.data?.donation) {
+        setSelectedActiveMission(res.data.donation);
+      }
     } catch (err) {
-      addToast(err.response?.data?.message || 'Error claiming this mission', 'error');
+      addToast(err.response?.data?.message || 'Error accepting this mission', 'error');
+    }
+  };
+
+  const rejectMission = async (id) => {
+    try {
+      await api.put(`/donations/${id}/reject`).catch(() => api.put(`/donations/${id}/status`, { status: 'Pending' }));
+      addToast('Donation rejected and released back to available food feed.', 'info');
+      setSelectedActiveMission(prev => (prev?._id === id || prev?.id === id ? null : prev));
+    } catch (err) {
+      addToast(err.response?.data?.message || 'Failed to reject donation', 'error');
     }
   };
 
   const updateMissionStatus = async (id, newStatus) => {
     try {
       await api.put(`/donations/${id}/status`, { status: newStatus });
-      await fetchData();
       addToast(`Mission status updated to "${newStatus}"`, 'success');
     } catch (err) {
       addToast(err.response?.data?.message || 'Failed to update mission status', 'error');
@@ -220,42 +261,35 @@ export default function NgoDashboard() {
   };
 
   // Available food listings
-  const availableMissions = donations.filter(d => d.status === 'available');
-
-  // Claimed active missions — safely compare ObjectId string or populated object
-  const myClaimedMissions = donations.filter(d =>
-    String(d.claimedBy?._id || d.claimedBy) === String(user?._id || user?.id) &&
-    ['claimed', 'NGO Accepted', 'Picked Up', 'In Transit', 'Delivered', 'completed'].includes(d.status)
+  const availableMissions = donations.filter(d =>
+    ['available', 'Pending', 'pending', 'Posted', 'AI Verified'].includes(d.status)
   );
 
+  // Claimed active missions — safely compare ObjectId string or populated object
+  const currentUserId = user?.uid || user?.id || user?._id;
+  const myClaimedMissions = donations.filter(d => {
+    const ngoId = d.assignedNgoId || d.claimedBy;
+    const isAssigned = String(ngoId) === String(currentUserId) ||
+      (typeof ngoId === 'object' && String(ngoId?._id || ngoId?.id) === String(currentUserId));
+    const isClaimedStatus = ['claimed', 'Accepted', 'NGO Accepted', 'Picked Up', 'In Transit', 'Delivered', 'completed', 'Completed'].includes(d.status);
+    return isAssigned && isClaimedStatus;
+  });
+
   const getCurrentStep = (mission) => {
+    if (!mission) return 1;
     const status = mission.status;
-    const localVal = getLocalStatus(mission._id);
     
-    if (status === 'completed') return 8;
-    if (status === 'Delivered') return 7;
-    if (status === 'In Transit') return 6;
-    if (status === 'Picked Up') return 5;
-    if (localVal === 'Pickup Started') return 4;
-    if (status === 'claimed' || status === 'NGO Accepted') return 3;
-    if (status === 'available') return 2;
+    if (status === 'completed' || status === 'Completed' || status === 'Delivered') return 5;
+    if (status === 'In Transit') return 4;
+    if (status === 'Picked Up') return 3;
+    if (status === 'claimed' || status === 'NGO Accepted' || status === 'Accepted') return 2;
+    if (['available', 'Pending', 'pending', 'Posted', 'AI Verified'].includes(status)) return 1;
     return 1;
   };
 
   const handleCopyAddress = (address) => {
     navigator.clipboard.writeText(address);
     addToast('Pickup Address copied to clipboard!', 'success');
-  };
-
-  const handleProofPhotoChange = (e) => {
-    const file = e.target.files[0];
-    if (file) {
-      const reader = new FileReader();
-      reader.onloadend = () => {
-        setProofPhoto(reader.result);
-      };
-      reader.readAsDataURL(file);
-    }
   };
 
   const getFoodImage = (foodType) => {
@@ -270,10 +304,9 @@ export default function NgoDashboard() {
     return images[String(foodType).toLowerCase().trim()] || 'https://images.unsplash.com/photo-1498837167922-ddd27525d352?auto=format&fit=crop&w=600&q=80';
   };
 
-  const formatTime = (dateStr) => {
-    if (!dateStr) return '--';
-    const date = new Date(dateStr);
-    if (isNaN(date.getTime())) return '--';
+  const formatTime = (dateVal) => {
+    const date = parseSafeDate(dateVal);
+    if (!date) return '--';
     return date.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
   };
 
@@ -308,7 +341,7 @@ export default function NgoDashboard() {
               <ShieldCheck size={14} /> NGO Control Center
             </span>
             <h1 className="text-3xl font-extrabold text-slate-900 tracking-tight mt-1 flex items-center gap-3">
-              Welcome, <span className="text-slate-800 font-bold">{user?.organization || '456'}</span>
+              Welcome, <span className="text-slate-800 font-bold">{getUserDisplayName ? getUserDisplayName(user) : (user?.displayName || user?.name || user?.fullName || 'User')}</span>
               <button 
                 onClick={() => setShowNotification(!showNotification)}
                 className="w-10 h-10 rounded-full bg-white border border-slate-100 shadow-sm flex items-center justify-center text-slate-500 hover:text-slate-800 transition relative"
@@ -471,12 +504,21 @@ export default function NgoDashboard() {
                             <span className="text-[9px] font-bold text-slate-400 uppercase block">Quantity</span>
                             <span className="text-xs font-black text-emerald-600">{meals} Meals</span>
                           </div>
-                          <button 
-                            onClick={() => claimMission(d._id)}
-                            className="bg-[#0F172A] hover:bg-[#1E293B] text-white text-xs font-bold py-2 px-4 rounded-xl transition shadow-sm"
-                          >
-                            Claim Mission
-                          </button>
+                          <div className="flex items-center gap-2">
+                            <button 
+                              onClick={() => rejectMission(d._id)}
+                              className="bg-rose-50 hover:bg-rose-100 text-rose-600 text-xs font-bold py-2 px-3 rounded-xl transition border border-rose-200"
+                              title="Reject Donation"
+                            >
+                              Reject
+                            </button>
+                            <button 
+                              onClick={() => claimMission(d._id)}
+                              className="bg-[#059669] hover:bg-[#047857] text-white text-xs font-bold py-2 px-4 rounded-xl transition shadow-sm"
+                            >
+                              Accept Donation
+                            </button>
+                          </div>
                         </div>
 
                       </div>
@@ -597,19 +639,16 @@ export default function NgoDashboard() {
           <div className="absolute top-1/2 left-0 right-0 h-1 bg-slate-100 -translate-y-1/2 hidden md:block z-0" />
           <div 
             className="absolute top-1/2 left-0 h-1 bg-[#059669] -translate-y-1/2 hidden md:block z-0 transition-all duration-500 shadow-[0_0_8px_#10B981]" 
-            style={{ width: `${((currentStepIndex - 1) / 7) * 100}%` }}
+            style={{ width: `${((currentStepIndex - 1) / 4) * 100}%` }}
           />
 
           {/* Stepper Nodes */}
           {[
             { label: 'Donation Posted', icon: Package },
-            { label: 'AI Verified', icon: Sparkles },
             { label: 'NGO Accepted', icon: CheckSquare },
-            { label: 'Pickup Started', icon: Navigation },
             { label: 'Food Picked Up', icon: Utensils },
             { label: 'In Transit', icon: Truck },
-            { label: 'Delivered', icon: MapPin },
-            { label: 'Completed', icon: CheckCircle2 }
+            { label: 'Delivered', icon: CheckCircle2 }
           ].map((step, idx) => {
             const stepNum = idx + 1;
             const completed = stepNum < currentStepIndex;
@@ -645,99 +684,21 @@ export default function NgoDashboard() {
         {/* Left Columns: Map, Live Tracking, Timelines */}
         <div className="lg:col-span-2 flex flex-col gap-8">
           
-          {/* Location Map Card */}
-          <div className="bg-white border border-slate-100 rounded-[32px] p-6 shadow-sm flex flex-col gap-4 hover:shadow-md transition duration-200">
-            <span className="text-xs font-bold text-slate-400 uppercase tracking-wider flex items-center gap-1.5">
-              <Map size={14} className="text-[#059669]" /> Live Mission Route Map
-            </span>
-
-            <div className="w-full h-[360px] rounded-2xl overflow-hidden border border-slate-100 relative z-10">
-              {selectedActiveMission.latitude ? (
-                <MapContainer 
-                  center={pickupCoords} 
-                  zoom={14} 
-                  style={{ width: '100%', height: '100%' }}
-                  zoomControl={false}
-                  attributionControl={false}
-                >
-                  <TileLayer url="https://{s}.tile.openstreetmap.org/{z}/{x}/{y}.png" />
-                  <Marker position={pickupCoords} icon={greenMarkerIcon}>
-                    <Popup><span className="text-xs font-bold">Pickup: {selectedActiveMission.pickupAddress}</span></Popup>
-                  </Marker>
-                  <Marker position={deliveryCoords} icon={redMarkerIcon}>
-                    <Popup><span className="text-xs font-bold">Delivery Location</span></Popup>
-                  </Marker>
-                  <Marker position={volunteerCoords} icon={volunteerMarkerIcon}>
-                    <Popup><span className="text-xs font-bold">Volunteer: Alex Miller</span></Popup>
-                  </Marker>
-                  <Polyline positions={[pickupCoords, deliveryCoords]} color="#059669" dashArray="6, 8" weight={3} />
-                </MapContainer>
-              ) : (
-                <div className="bg-slate-50 h-full w-full flex items-center justify-center text-xs text-slate-400 font-medium">
-                  <AlertTriangle size={16} className="mr-1.5" /> Coordinates unavailable
-                </div>
-              )}
-              
-              {/* Live GPS Coordination HUD */}
-              <div className="absolute top-4 left-4 z-[400] bg-slate-900/90 text-white backdrop-blur px-3 py-1.5 rounded-xl text-[10px] font-mono shadow-md flex items-center gap-2">
-                <span className="w-2 h-2 rounded-full bg-emerald-500 animate-ping"></span>
-                GPS: {selectedActiveMission.latitude?.toFixed(4)}, {selectedActiveMission.longitude?.toFixed(4)}
-              </div>
-
-              {/* Travel metrics HUD overlay */}
-              <div className="absolute bottom-4 right-4 z-[400] bg-white/95 backdrop-blur border border-slate-100 p-3 rounded-2xl text-xs font-extrabold flex gap-4 shadow-lg">
-                <div>
-                  <span className="text-[9px] text-slate-400 block uppercase">Distance</span>
-                  <span className="text-slate-800 text-sm">3.8 km</span>
-                </div>
-                <div className="border-l border-slate-100 pl-4">
-                  <span className="text-[9px] text-slate-400 block uppercase">Travel Time</span>
-                  <span className="text-[#059669] text-sm">12 mins</span>
-                </div>
-              </div>
-            </div>
-
-            {/* Addresses & Actions */}
-            <div className="flex flex-col gap-3 mt-1">
-              <div className="flex flex-col gap-2.5 text-xs">
-                <div className="flex items-start gap-3">
-                  <div className="w-5 h-5 rounded-full bg-emerald-50 text-[#059669] flex items-center justify-center flex-shrink-0 mt-0.5 font-bold">A</div>
-                  <div>
-                    <span className="text-[9px] text-slate-400 block uppercase font-bold">Pickup Address</span>
-                    <span className="text-slate-800 font-bold">{selectedActiveMission.pickupAddress}</span>
-                  </div>
-                </div>
-                <div className="flex items-start gap-3 border-t border-slate-50 pt-2.5">
-                  <div className="w-5 h-5 rounded-full bg-rose-50 text-rose-600 flex items-center justify-center flex-shrink-0 mt-0.5 font-bold">B</div>
-                  <div>
-                    <span className="text-[9px] text-slate-400 block uppercase font-bold">Delivery Address</span>
-                    <span className="text-slate-800 font-bold">Nearest Verified Community Care Center, Care District</span>
-                  </div>
-                </div>
-              </div>
-
-              <div className="grid grid-cols-3 gap-2 border-t border-slate-100/50 pt-3">
-                <button 
-                  onClick={() => window.open(`https://www.google.com/maps/dir/?api=1&origin=${selectedActiveMission.latitude},${selectedActiveMission.longitude}&destination=${selectedActiveMission.latitude + 0.008},${selectedActiveMission.longitude - 0.012}`, '_blank')}
-                  className="bg-slate-50 hover:bg-slate-100 text-slate-700 text-xs font-bold py-2.5 rounded-xl transition flex items-center justify-center gap-1.5"
-                >
-                  <Navigation size={14} /> Navigate
-                </button>
-                <button 
-                  onClick={() => handleCopyAddress(selectedActiveMission.pickupAddress)}
-                  className="bg-slate-50 hover:bg-slate-100 text-slate-700 text-xs font-bold py-2.5 rounded-xl transition flex items-center justify-center gap-1.5"
-                >
-                  <Copy size={14} /> Copy Address
-                </button>
-                <button 
-                  onClick={() => window.open(`https://www.google.com/maps/search/?api=1&query=${selectedActiveMission.latitude},${selectedActiveMission.longitude}`, '_blank')}
-                  className="bg-[#059669] hover:bg-[#047857] text-white text-xs font-bold py-2.5 rounded-xl transition flex items-center justify-center gap-1.5"
-                >
-                  Directions
-                </button>
-              </div>
-            </div>
-          </div>
+          {/* Location Map Card with Google Maps & Realtime GPS */}
+          <GoogleMapExplorer
+            donorLocation={{
+              lat: selectedActiveMission.latitude || 17.3850,
+              lng: selectedActiveMission.longitude || 78.4867,
+              address: selectedActiveMission.pickupAddress || 'Donor Location'
+            }}
+            ngoLocation={{
+              lat: selectedActiveMission.latitude ? selectedActiveMission.latitude + 0.008 : 17.4399,
+              lng: selectedActiveMission.longitude ? selectedActiveMission.longitude - 0.012 : 78.4983,
+              address: 'Verified Community Care Center, Care District'
+            }}
+            nearbyDonations={donations.filter(d => d.status === 'Pending' || d.status === 'pending' || d.status === 'available')}
+            onSelectDonation={(donation) => setSelectedActiveMission(donation)}
+          />
 
           {/* Live Tracking Information Card */}
           <div className="bg-white border border-slate-100 rounded-[32px] p-6 shadow-sm hover:shadow-md transition duration-200 flex flex-col gap-4">
@@ -779,7 +740,10 @@ export default function NgoDashboard() {
               </div>
               <div className="flex justify-between border-b border-slate-50 pb-2">
                 <span className="text-slate-400 font-bold uppercase tracking-wider text-[9px]">Est. Delivery Time</span>
-                <span>{formatTime(new Date(new Date(selectedActiveMission.createdAt).getTime() + 45 * 60000))}</span>
+                <span>{(() => {
+                  const pDate = parseSafeDate(selectedActiveMission?.createdAt);
+                  return pDate ? formatTime(new Date(pDate.getTime() + 45 * 60000)) : '--';
+                })()}</span>
               </div>
               <div className="flex justify-between border-b border-slate-50 pb-2">
                 <span className="text-slate-400 font-bold uppercase tracking-wider text-[9px]">Food Category</span>
@@ -805,14 +769,11 @@ export default function NgoDashboard() {
             </span>
             <div className="flex flex-col gap-4 ml-2.5 relative border-l border-slate-100 pl-4 py-2">
               {[
-                { time: '10:30 AM', title: 'Donation Posted', desc: 'Fresh Foods Grocer published surplus items', active: true },
-                { time: '10:32 AM', title: 'AI Verified', desc: 'Freshness certified at 98% quality', active: true },
-                { time: '10:35 AM', title: 'NGO Accepted', desc: 'Mercy Soup Kitchen claimed redistribution mission', active: currentStepIndex >= 3 },
-                { time: '10:45 AM', title: 'Volunteer Assigned', desc: 'Alex Miller accepted delivery dispatch request', active: currentStepIndex >= 4 },
-                { time: '11:00 AM', title: 'Pickup Started', desc: 'Courier en route to pick up packages', active: currentStepIndex >= 4 && getLocalStatus(selectedActiveMission._id) === 'Pickup Started' },
-                { time: '11:12 AM', title: 'Food Picked Up', desc: 'Surplus food items collected by volunteer', active: currentStepIndex >= 5 },
-                { time: '11:22 AM', title: 'In Transit', desc: 'Vehicle in transit to recipient center', active: currentStepIndex >= 6 },
-                { time: '11:35 AM', title: 'Delivered', desc: 'Safe food distribution complete', active: currentStepIndex >= 7 }
+                { time: '10:30 AM', title: 'Donation Posted', desc: 'Donor published surplus food items', active: true },
+                { time: '10:35 AM', title: 'NGO Accepted', desc: 'Redistribution mission accepted by NGO', active: currentStepIndex >= 2 },
+                { time: '11:12 AM', title: 'Food Picked Up', desc: 'Surplus food items collected from donor', active: currentStepIndex >= 3 },
+                { time: '11:22 AM', title: 'In Transit', desc: 'Food items in transit to recipient destination', active: currentStepIndex >= 4 },
+                { time: '11:35 AM', title: 'Delivered', desc: 'Safe food distribution successfully completed', active: currentStepIndex >= 5 }
               ].map((log, idx) => (
                 <div key={idx} className="relative flex flex-col gap-0.5">
                   <span className={`absolute -left-[22.5px] top-1 w-3 h-3 rounded-full border-2 ${
@@ -902,60 +863,13 @@ export default function NgoDashboard() {
               </div>
             </div>
 
-            <div className="grid grid-cols-3 gap-2 border-t border-slate-50 pt-3">
-              <a 
-                href="tel:+15553028922"
-                onClick={() => addToast('Calling donor...', 'info')}
-                className="bg-slate-50 hover:bg-slate-100 text-slate-700 text-xs font-bold py-2.5 rounded-xl text-center transition"
-              >
-                Call
-              </a>
-              <a 
-                href="mailto:donor@foodshare.com"
-                onClick={() => addToast('Opening mail composer...', 'info')}
-                className="bg-slate-50 hover:bg-slate-100 text-slate-700 text-xs font-bold py-2.5 rounded-xl text-center transition"
-              >
-                Message
-              </a>
+            <div className="flex border-t border-slate-50 pt-3">
               <button 
                 onClick={() => addToast(`Donor Location: ${selectedActiveMission.pickupAddress}`, 'info')}
-                className="bg-[#059669] hover:bg-[#047857] text-white text-xs font-bold py-2.5 rounded-xl transition"
+                className="w-full bg-[#059669] hover:bg-[#047857] text-white text-xs font-bold py-2.5 rounded-xl transition"
               >
-                View Donor
+                View Donor Location
               </button>
-            </div>
-          </div>
-
-          {/* Volunteer Info Card */}
-          <div className="bg-white border border-slate-100 rounded-[32px] p-6 shadow-sm hover:shadow-md transition duration-200 flex flex-col gap-4">
-            <span className="text-xs font-bold text-slate-400 uppercase tracking-wider flex items-center gap-1.5">
-              <User size={14} className="text-[#059669]" /> Assigned Logistics Courier
-            </span>
-            <div className="flex items-center gap-3">
-              <img 
-                src="https://images.unsplash.com/photo-1500648767791-00dcc994a43e?auto=format&fit=crop&w=150&h=150&q=80" 
-                alt="Alex Miller"
-                className="w-12 h-12 rounded-full object-cover border border-slate-100"
-              />
-              <div>
-                <h4 className="font-extrabold text-slate-900">Alex Miller</h4>
-                <span className="text-[10px] text-[#059669] font-bold block">Eco-Couriers Partner</span>
-              </div>
-            </div>
-            
-            <div className="border-t border-slate-50 pt-3 flex flex-col gap-2 text-xs font-semibold text-slate-600">
-              <div className="flex justify-between">
-                <span className="text-slate-400 font-bold uppercase tracking-wide text-[9px]">Vehicle Spec</span>
-                <span>E-Bike Cargo v2 (AP-09-XY-8821)</span>
-              </div>
-              <div className="flex justify-between">
-                <span className="text-slate-400 font-bold uppercase tracking-wide text-[9px]">Phone</span>
-                <span>+1 (555) 890-2134</span>
-              </div>
-              <div className="flex justify-between">
-                <span className="text-slate-400 font-bold uppercase tracking-wide text-[9px]">Courier Status</span>
-                <span className="text-amber-600 font-bold">En Route to Merchant</span>
-              </div>
             </div>
           </div>
 
@@ -1008,7 +922,7 @@ export default function NgoDashboard() {
             <BellRing size={20} className="text-[#059669] flex-shrink-0 animate-bounce" />
             <div className="text-xs">
               <span className="font-extrabold text-slate-800 block">Redistribution Update</span>
-              <span className="text-slate-500">Live tracker is active. Complete proof form upon arriving at target center coordinates.</span>
+              <span className="text-slate-500">Live tracker active. Tap "Confirm Reached Destination" when courier arrives at recipient center.</span>
             </div>
           </div>
 
@@ -1016,7 +930,7 @@ export default function NgoDashboard() {
 
       </div>
 
-      {/* Mission Action Panel & Delivery Proof */}
+      {/* Mission Action Panel */}
       <div className="bg-slate-900 text-white rounded-[32px] p-8 shadow-lg flex flex-col gap-6 relative overflow-hidden mt-6">
         <div className="absolute -top-24 -left-24 w-64 h-64 rounded-full bg-[#059669]/5 blur-3xl pointer-events-none"></div>
         
@@ -1024,35 +938,20 @@ export default function NgoDashboard() {
           <span className="text-xs font-bold text-emerald-400 uppercase tracking-wider flex items-center gap-1.5">
             <Sparkles size={14} /> Mission Logistics Action Panel
           </span>
-          <p className="text-slate-400 text-xs mt-1">Execute the logistics workflow sequentially to transition this mission from dispatch to delivery verification.</p>
+          <p className="text-slate-400 text-xs mt-1">Execute the logistics workflow sequentially to transition this mission from dispatch to delivery completion.</p>
         </div>
 
         {/* Current Active Stage Actions */}
         <div className="border-t border-slate-800 pt-6 flex flex-col gap-6">
           
-          {/* Render buttons according to the current Step */}
-          {currentStepIndex === 3 && (
-            <div className="flex flex-col gap-3">
-              <span className="text-xs font-bold text-slate-350">Step 2: Initiate Volunteer Pickup</span>
-              <button
-                onClick={() => {
-                  setLocalStatus(selectedActiveMission._id, 'Pickup Started');
-                  addToast('Pickup started! Volunteer is dispatching now.', 'success');
-                }}
-                className="w-full md:w-auto bg-[#059669] hover:bg-[#047857] text-white text-sm font-black py-4 px-8 rounded-2xl shadow-lg shadow-emerald-500/10 transition transform hover:scale-[1.02] active:scale-[0.98]"
-              >
-                Start Pickup Process
-              </button>
-            </div>
-          )}
-
-          {currentStepIndex === 4 && (
+          {/* Render buttons according to currentStepIndex */}
+          {currentStepIndex === 2 && (
             <div className="flex flex-col gap-3">
               <span className="text-xs font-bold text-slate-350">Step 3: Collect Food Items from Donor</span>
               <button
                 onClick={async () => {
                   await updateMissionStatus(selectedActiveMission._id, 'Picked Up');
-                  addToast('Food items successfully verified & picked up!', 'success');
+                  addToast('Food items successfully collected from donor!', 'success');
                 }}
                 className="w-full md:w-auto bg-amber-500 hover:bg-amber-600 text-white text-sm font-black py-4 px-8 rounded-2xl shadow-lg shadow-amber-500/10 transition transform hover:scale-[1.02] active:scale-[0.98]"
               >
@@ -1061,13 +960,13 @@ export default function NgoDashboard() {
             </div>
           )}
 
-          {currentStepIndex === 5 && (
+          {currentStepIndex === 3 && (
             <div className="flex flex-col gap-3">
-              <span className="text-xs font-bold text-slate-350">Step 4: Dispatch Courier to Recipient</span>
+              <span className="text-xs font-bold text-slate-350">Step 4: Dispatch Courier / Start Delivery Transit</span>
               <button
                 onClick={async () => {
                   await updateMissionStatus(selectedActiveMission._id, 'In Transit');
-                  addToast('Delivery is in transit to destination.', 'success');
+                  addToast('Delivery is now in transit to recipient destination.', 'success');
                 }}
                 className="w-full md:w-auto bg-blue-600 hover:bg-blue-700 text-white text-sm font-black py-4 px-8 rounded-2xl shadow-lg shadow-blue-500/10 transition transform hover:scale-[1.02] active:scale-[0.98]"
               >
@@ -1076,13 +975,13 @@ export default function NgoDashboard() {
             </div>
           )}
 
-          {currentStepIndex === 6 && (
+          {currentStepIndex === 4 && (
             <div className="flex flex-col gap-3">
-              <span className="text-xs font-bold text-slate-350">Step 5: Verify Arrival at Target Destination</span>
+              <span className="text-xs font-bold text-slate-350">Step 5: Confirm Reached Destination & Complete Delivery</span>
               <button
-                onClick={() => {
-                  setLocalStatus(selectedActiveMission._id, 'Reached Destination');
-                  addToast('Arrived at recipient destination. Please upload proof.', 'success');
+                onClick={async () => {
+                  await updateMissionStatus(selectedActiveMission._id, 'Delivered');
+                  addToast('Delivery completed successfully. Thank you for helping reduce food waste.', 'success');
                 }}
                 className="w-full md:w-auto bg-emerald-600 hover:bg-emerald-700 text-white text-sm font-black py-4 px-8 rounded-2xl shadow-lg shadow-emerald-500/10 transition transform hover:scale-[1.02] active:scale-[0.98]"
               >
@@ -1091,136 +990,16 @@ export default function NgoDashboard() {
             </div>
           )}
 
-          {currentStepIndex === 7 && (
-            <div className="flex flex-col gap-6">
-              <div className="border border-slate-800 bg-slate-900/50 p-6 rounded-2xl flex flex-col gap-5">
-                <span className="text-xs font-bold text-emerald-400 uppercase tracking-wider flex items-center gap-1.5">
-                  <FileText size={14} /> Step 6: Upload Delivery Proof & Sign-off
-                </span>
-
-                <div className="grid grid-cols-1 md:grid-cols-2 gap-5">
-                  <div className="flex flex-col gap-2">
-                    <label className="text-[10px] font-bold text-slate-400 uppercase">Upload Delivery Photo</label>
-                    <div className="border-2 border-dashed border-slate-700 hover:border-slate-500 rounded-xl p-4 transition-colors flex flex-col items-center justify-center gap-2 relative bg-slate-950/40">
-                      {proofPhoto ? (
-                        <div className="relative w-full h-24 rounded-lg overflow-hidden">
-                          <img src={proofPhoto} alt="Proof" className="w-full h-full object-cover" />
-                          <button 
-                            onClick={() => setProofPhoto(null)}
-                            className="absolute top-1 right-1 bg-red-500 hover:bg-red-600 text-white p-1 rounded-full transition"
-                          >
-                            <X size={12} />
-                          </button>
-                        </div>
-                      ) : (
-                        <>
-                          <input 
-                            type="file" 
-                            accept="image/*" 
-                            onChange={handleProofPhotoChange}
-                            className="absolute inset-0 opacity-0 cursor-pointer"
-                          />
-                          <Utensils size={20} className="text-slate-500" />
-                          <span className="text-[10px] text-slate-400 font-bold">Drag photo or click to browse</span>
-                        </>
-                      )}
-                    </div>
-                  </div>
-
-                  <div className="flex flex-col gap-4 text-xs">
-                    <div className="flex flex-col gap-1.5">
-                      <label className="text-[10px] font-bold text-slate-400 uppercase">Recipient Name</label>
-                      <input 
-                        type="text" 
-                        value={recipientName}
-                        onChange={(e) => setRecipientName(e.target.value)}
-                        placeholder="E.g., Sister Maria"
-                        className="bg-slate-950/60 border border-slate-800 rounded-xl px-4 py-2.5 text-white placeholder-slate-600 focus:outline-none focus:border-[#059669] font-bold"
-                      />
-                    </div>
-
-                    <div className="flex flex-col gap-1.5">
-                      <label className="text-[10px] font-bold text-slate-400 uppercase">Recipient Signature (Type Name)</label>
-                      <input 
-                        type="text" 
-                        value={recipientSignature}
-                        onChange={(e) => setRecipientSignature(e.target.value)}
-                        placeholder="Type full name to sign"
-                        className="bg-slate-950/60 border border-slate-800 rounded-xl px-4 py-2.5 text-white placeholder-slate-600 focus:outline-none focus:border-[#059669] font-mono italic"
-                      />
-                    </div>
-                  </div>
-                </div>
-
-                <div className="flex flex-col gap-1.5">
-                  <label className="text-[10px] font-bold text-slate-400 uppercase">Delivery & Verification Notes</label>
-                  <textarea 
-                    rows={2}
-                    value={deliveryNotes}
-                    onChange={(e) => setDeliveryNotes(e.target.value)}
-                    placeholder="Enter any feedback or distribution observations..."
-                    className="bg-slate-950/60 border border-slate-800 rounded-xl px-4 py-2.5 text-white placeholder-slate-600 focus:outline-none focus:border-[#059669]"
-                  />
-                </div>
-
-                <label className="flex items-start gap-3 cursor-pointer text-xs select-none">
-                  <input 
-                    type="checkbox"
-                    checked={confirmChecked}
-                    onChange={(e) => setConfirmChecked(e.target.checked)}
-                    className="mt-0.5 rounded border-slate-700 bg-slate-950 text-[#059669] focus:ring-emerald-500"
-                  />
-                  <span className="text-slate-400 font-semibold leading-relaxed">
-                    I confirm that the surplus food was successfully delivered in safe, edible condition.
-                  </span>
-                </label>
-              </div>
-
-              <button
-                onClick={async () => {
-                  await updateMissionStatus(selectedActiveMission._id, 'completed');
-                  addToast('Surplus food distribution successfully completed! Impact registered.', 'success');
-                }}
-                disabled={!proofPhoto || !recipientName || !recipientSignature || !confirmChecked}
-                className={`w-full md:w-auto text-sm font-black py-4 px-8 rounded-2xl transition transform ${
-                  (proofPhoto && recipientName && recipientSignature && confirmChecked)
-                    ? 'bg-[#059669] hover:bg-[#047857] text-white shadow-lg shadow-emerald-500/10 hover:scale-[1.02] active:scale-[0.98]'
-                    : 'bg-slate-800 text-slate-500 cursor-not-allowed'
-                }`}
-              >
-                Complete Mission & Log Impact
-              </button>
-            </div>
-          )}
-
-          {currentStepIndex === 8 && (
+          {currentStepIndex === 5 && (
             <div className="bg-emerald-955/30 border border-emerald-900/50 p-6 rounded-2xl flex flex-col gap-4 text-xs font-semibold">
               <div className="flex items-center gap-3">
                 <div className="w-10 h-10 bg-emerald-500 rounded-full flex items-center justify-center text-white shadow-lg shadow-emerald-500/20">
                   <CheckCircle2 size={20} />
                 </div>
                 <div>
-                  <h4 className="text-base font-extrabold text-emerald-400">Mission Completed Successfully</h4>
-                  <p className="text-slate-400 text-xs">All packages have been logged, signed, and distributed safely.</p>
+                  <h4 className="text-base font-extrabold text-emerald-400">Delivery Completed Successfully</h4>
+                  <p className="text-slate-400 text-xs">Surplus food has been safely delivered to the destination. Thank you for helping reduce food waste.</p>
                 </div>
-              </div>
-
-              {/* Display Signed Proof details */}
-              <div className="border-t border-slate-800/80 pt-4 flex flex-col gap-2.5 text-slate-350">
-                <div className="flex justify-between">
-                  <span className="text-slate-500 font-bold uppercase tracking-wider text-[9px]">Verified Recipient</span>
-                  <span>{recipientName || 'Community Center Manager'}</span>
-                </div>
-                <div className="flex justify-between">
-                  <span className="text-slate-500 font-bold uppercase tracking-wider text-[9px]">Digital Signature</span>
-                  <span className="font-mono italic text-emerald-400">{recipientSignature || 'Sister Maria'}</span>
-                </div>
-                {deliveryNotes && (
-                  <div className="flex flex-col gap-1 mt-1 bg-slate-950/20 p-3 rounded-xl border border-slate-800">
-                    <span className="text-slate-500 font-bold uppercase tracking-wider text-[9px]">Verification Notes</span>
-                    <span className="text-slate-350 italic font-normal leading-relaxed">{deliveryNotes}</span>
-                  </div>
-                )}
               </div>
             </div>
           )}

@@ -9,6 +9,7 @@ import Footer from './components/Footer';
 import Home from './pages/Home';
 import Login from './pages/Login';
 import Register from './pages/Register';
+import ForgotPassword from './pages/ForgotPassword';
 import Dashboard from './pages/Dashboard';
 import Donate from './pages/Donate';
 
@@ -37,7 +38,7 @@ const PrivateRoute = ({ children }) => {
   const { user, loading } = useAuth();
   if (loading) {
     return (
-      <div className="flex-1 min-h-screen flex items-center justify-center bg-slate-950">
+      <div className="flex-1 min-h-screen flex items-center justify-center bg-[#F8FAFC]">
         <div className="w-8 h-8 border-4 border-emerald-500/20 border-t-emerald-500 rounded-full animate-spin" />
       </div>
     );
@@ -45,16 +46,28 @@ const PrivateRoute = ({ children }) => {
   return user ? children : <Navigate to="/login" replace />;
 };
 
+// Redirect logged-in users away from auth pages (/login, /register, etc.) to their appropriate dashboard
+const PublicOnlyRoute = ({ children }) => {
+  const { user, loading } = useAuth();
+  if (loading) return <Spinner />;
+  if (user) {
+    if (user.role === 'admin') return <Navigate to="/admin/dashboard" replace />;
+    if (user.role === 'charity' || user.role === 'ngo') return <Navigate to="/ngo-dashboard" replace />;
+    return <Navigate to="/dashboard" replace />;
+  }
+  return children;
+};
+
 // Smart dashboard redirect by role
 const SmartDashboard = () => {
   const { user } = useAuth();
   if (user?.role === 'admin') return <Navigate to="/admin/dashboard" replace />;
-  if (user?.role === 'charity') return <Navigate to="/ngo-dashboard" replace />;
+  if (user?.role === 'charity' || user?.role === 'ngo') return <Navigate to="/ngo-dashboard" replace />;
   return <Dashboard />;
 };
 
 const Spinner = () => (
-  <div className="flex-1 min-h-screen flex items-center justify-center bg-slate-950">
+  <div className="flex-1 min-h-screen flex items-center justify-center bg-[#F8FAFC]">
     <div className="w-8 h-8 border-4 border-emerald-500/20 border-t-emerald-500 rounded-full animate-spin" />
   </div>
 );
@@ -71,7 +84,7 @@ const CharityRoute = ({ children }) => {
   const { user, loading } = useAuth();
   if (loading) return <Spinner />;
   if (!user) return <Navigate to="/login" replace />;
-  if (user.role !== 'charity') return <Navigate to="/dashboard" replace />;
+  if (user.role !== 'charity' && user.role !== 'ngo') return <Navigate to="/dashboard" replace />;
   return children;
 };
 
@@ -81,7 +94,8 @@ function AppContent() {
   const isLightTheme = [
     '/', '/login', '/register', '/analytics', '/dashboard', '/ai-explanation', '/about',
     '/donate', '/donor-portal', '/impact', '/my-donations', '/find-food', '/ngo-dashboard', '/ngo-impact',
-    '/admin/login', '/admin/dashboard', '/profile', '/donation-success', '/leaderboard', '/certificate'
+    '/admin/login', '/admin/dashboard', '/profile', '/donation-success', '/leaderboard', '/certificate',
+    '/load-testing', '/admin/load-testing'
   ].includes(location.pathname) || location.pathname.startsWith('/donation/');
 
   return (
@@ -91,8 +105,9 @@ function AppContent() {
       <main className="flex-1 flex flex-col">
         <Routes>
           <Route path="/" element={<Home />} />
-          <Route path="/login" element={<Login />} />
-          <Route path="/register" element={<Register />} />
+          <Route path="/login" element={<PublicOnlyRoute><Login /></PublicOnlyRoute>} />
+          <Route path="/register" element={<PublicOnlyRoute><Register /></PublicOnlyRoute>} />
+          <Route path="/forgot-password" element={<PublicOnlyRoute><ForgotPassword /></PublicOnlyRoute>} />
           <Route path="/analytics" element={<Analytics />} />
           <Route path="/leaderboard" element={<Leaderboard />} />
           <Route path="/ai-explanation" element={<AiExplanation />} />
@@ -196,7 +211,7 @@ function AppContent() {
           />
 
           {/* Admin Routes */}
-          <Route path="/admin/login" element={<AdminLogin />} />
+          <Route path="/admin/login" element={<PublicOnlyRoute><AdminLogin /></PublicOnlyRoute>} />
           <Route
             path="/admin/dashboard"
             element={

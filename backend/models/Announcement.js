@@ -1,36 +1,19 @@
-import mongoose from 'mongoose';
+import db from '../config/db.js';
 
-const announcementSchema = new mongoose.Schema({
-  title: {
-    type: String,
-    required: [true, 'Please add an announcement title'],
-    trim: true,
+export const Announcement = {
+  async find(query = {}) {
+    const snapshot = await db.collection('announcements').get();
+    return snapshot.docs.map(doc => ({ id: doc.id, _id: doc.id, ...doc.data() }));
   },
-  content: {
-    type: String,
-    required: [true, 'Please add announcement content'],
-    trim: true,
-  },
-  type: {
-    type: String,
-    enum: ['info', 'warning', 'success', 'alert'],
-    default: 'info',
-  },
-  targetAudience: {
-    type: String,
-    enum: ['all', 'donor', 'charity'],
-    default: 'all',
-  },
-  createdBy: {
-    type: mongoose.Schema.Types.ObjectId,
-    ref: 'User',
-    required: true,
-  },
-  createdAt: {
-    type: Date,
-    default: Date.now,
-  },
-});
 
-const Announcement = mongoose.model('Announcement', announcementSchema);
+  async create(data) {
+    const newDoc = {
+      ...data,
+      createdAt: new Date().toISOString()
+    };
+    const docRef = await db.collection('announcements').add(newDoc);
+    return { id: docRef.id, _id: docRef.id, ...newDoc };
+  }
+};
+
 export default Announcement;

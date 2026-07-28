@@ -1,10 +1,10 @@
 import Donation from '../models/Donation.js';
 import User from '../models/User.js';
 
-export const calculateImpact = (donations) => {
+export const calculateImpact = (donations = []) => {
   let totalMeals = 0;
   donations.forEach(d => {
-    if (d.quantity) {
+    if (d && d.quantity) {
       const match = String(d.quantity).match(/(\d+(\.\d+)?)/);
       if (match) totalMeals += parseFloat(match[0]);
     }
@@ -26,70 +26,128 @@ export const calculateImpact = (donations) => {
 };
 
 export const getGlobalStats = async () => {
-  const donations = await Donation.find().populate('donor', 'name organization');
-  const impact = calculateImpact(donations);
-  
-  const totalDonations = donations.length;
-  const claimedCount = donations.filter(d => ['claimed', 'completed', 'Delivered', 'NGO Accepted', 'Picked Up', 'In Transit'].includes(d.status)).length;
-  const activeMatches = donations.filter(d => ['claimed', 'NGO Accepted', 'Picked Up', 'In Transit'].includes(d.status)).length;
-  const redistributionRate = totalDonations > 0 ? Math.round((claimedCount / totalDonations) * 100) : 0;
-  
-  const activePartners = await User.countDocuments({ role: { $in: ['donor', 'charity'] } });
-  
-  const uniqueNgosList = await Donation.distinct('claimedBy', { claimedBy: { $ne: null } });
-  const ngosHelped = uniqueNgosList.length;
+  try {
+    const donations = (await Donation.find()) || [];
+    const impact = calculateImpact(donations);
+    
+    const totalDonations = donations.length;
+    const claimedCount = donations.filter(d => d && ['Accepted', 'Completed', 'claimed', 'completed', 'Delivered', 'NGO Accepted', 'Picked Up', 'In Transit'].includes(d.status)).length;
+    const activeMatches = donations.filter(d => d && ['Accepted', 'claimed', 'NGO Accepted', 'Picked Up', 'In Transit'].includes(d.status)).length;
+    const redistributionRate = totalDonations > 0 ? Math.round((claimedCount / totalDonations) * 100) : 0;
+    
+    const users = (await User.find()) || [];
+    const activePartners = users.filter(u => u && ['donor', 'charity', 'ngo'].includes(u.role)).length;
+    
+    const uniqueNgosList = Array.from(new Set(donations.map(d => d?.claimedBy || d?.assignedNgoId).filter(Boolean)));
+    const ngosHelped = uniqueNgosList.length;
 
-  let foodTypeBreakdown = {};
-  donations.forEach(d => {
-    const type = d.foodType ? d.foodType.charAt(0).toUpperCase() + d.foodType.slice(1).toLowerCase() : 'Other';
-    foodTypeBreakdown[type] = (foodTypeBreakdown[type] || 0) + 1;
-  });
+    let foodTypeBreakdown = {};
+    donations.forEach(d => {
+      if (d) {
+        const rawType = String(d.foodType || 'other').trim();
+        const type = rawType ? rawType.charAt(0).toUpperCase() + rawType.slice(1).toLowerCase() : 'Other';
+        foodTypeBreakdown[type] = (foodTypeBreakdown[type] || 0) + 1;
+      }
+    });
 
-  return {
-    ...impact,
-    totalDonations,
-    redistributionRate,
-    activePartners,
-    ngosHelped,
-    activeMatches,
-    foodTypeBreakdown
-  };
+    return {
+      ...impact,
+      totalDonations,
+      redistributionRate,
+      activePartners,
+      ngosHelped,
+      activeMatches,
+      foodTypeBreakdown
+    };
+  } catch (err) {
+    console.error('Error in getGlobalStats:', err);
+    return {
+      totalMeals: 0,
+      wastePreventedKg: 0,
+      co2PreventedKg: 0,
+      treesPlanted: 0,
+      carMilesSaved: 0,
+      totalDonations: 0,
+      redistributionRate: 0,
+      activePartners: 0,
+      ngosHelped: 0,
+      activeMatches: 0,
+      foodTypeBreakdown: {}
+    };
+  }
+};
+
+const extractId = (val) => {
+  if (!val) return '';
+  if (typeof val === 'string') return val;
+  if (typeof val === 'object') return val._id || val.id || val.uid || '';
+  return String(val);
 };
 
 export const getPersonalStats = async (userId, role) => {
-  let filter = {};
-  if (role === 'donor') filter = { donor: userId };
-  else if (role === 'charity') filter = { claimedBy: userId };
+  try {
+    const allDonations = (await Donation.find()) || [];
+    let donations = [];
+    const uidStr = extractId(userId);
 
-  const donations = await Donation.find(filter);
-  const impact = calculateImpact(donations);
+    if (role === 'donor') {
+      donations = allDonations.filter(d => {
+        const dId = extractId(d.donorId) || extractId(d.donor);
+        return dId && dId === uidStr;
+      });
+    } else if (role === 'charity' || role === 'ngo') {
+      donations = allDonations.filter(d => {
+        const ngoId = extractId(d.assignedNgoId) || extractId(d.claimedBy);
+        return ngoId && ngoId === uidStr;
+      });
+    } else {
+      donations = allDonations;
+    }
 
-  const totalDonations = donations.length;
-  const activeMissions = donations.filter(d => ['claimed', 'NGO Accepted', 'Picked Up', 'In Transit'].includes(d.status)).length;
-  
-  let ngosHelped = 0;
-  if (role === 'donor') {
-    const uniqueClaimers = new Set();
-    donations.forEach(d => {
-      if (d.claimedBy) uniqueClaimers.add(d.claimedBy.toString());
-    });
-    ngosHelped = uniqueClaimers.size;
+    const impact = calculateImpact(donations);
+
+    const totalDonations = donations.length;
+    const activeMissions = donations.filter(d => d && ['Accepted', 'claimed', 'NGO Accepted', 'Picked Up', 'In Transit'].includes(d.status)).length;
+    
+    let ngosHelped = 0;
+    if (role === 'donor') {
+      const uniqueClaimers = new Set();
+      donations.forEach(d => {
+        const c = extractId(d?.assignedNgoId) || extractId(d?.claimedBy);
+        if (c) uniqueClaimers.add(c);
+      });
+      ngosHelped = uniqueClaimers.size;
+    }
+
+    let donorsConnected = 0;
+    if (role === 'charity' || role === 'ngo') {
+      const uniqueDonors = new Set();
+      donations.forEach(d => {
+        const donorKey = extractId(d?.donorId) || extractId(d?.donor);
+        if (donorKey) uniqueDonors.add(donorKey);
+      });
+      donorsConnected = uniqueDonors.size;
+    }
+
+    return {
+      ...impact,
+      totalDonations,
+      activeMissions,
+      ngosHelped,
+      donorsConnected
+    };
+  } catch (err) {
+    console.error('Error in getPersonalStats:', err);
+    return {
+      totalMeals: 0,
+      wastePreventedKg: 0,
+      co2PreventedKg: 0,
+      treesPlanted: 0,
+      carMilesSaved: 0,
+      totalDonations: 0,
+      activeMissions: 0,
+      ngosHelped: 0,
+      donorsConnected: 0
+    };
   }
-
-  let donorsConnected = 0;
-  if (role === 'charity') {
-    const uniqueDonors = new Set();
-    donations.forEach(d => {
-      if (d.donor) uniqueDonors.add(d.donor.toString());
-    });
-    donorsConnected = uniqueDonors.size;
-  }
-
-  return {
-    ...impact,
-    totalDonations,
-    activeMissions,
-    ngosHelped,
-    donorsConnected
-  };
 };

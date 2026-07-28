@@ -1,29 +1,25 @@
-import mongoose from 'mongoose';
+import db from '../config/db.js';
 
-const notificationSchema = new mongoose.Schema({
-  user: {
-    type: mongoose.Schema.Types.ObjectId,
-    ref: 'User',
-    required: true
+export const Notification = {
+  async find(query = {}) {
+    let collectionRef = db.collection('notifications');
+    if (query.userId) {
+      const snapshot = await collectionRef.where('userId', '==', query.userId).get();
+      return snapshot.docs.map(doc => ({ id: doc.id, _id: doc.id, ...doc.data() }));
+    }
+    const snapshot = await collectionRef.get();
+    return snapshot.docs.map(doc => ({ id: doc.id, _id: doc.id, ...doc.data() }));
   },
-  text: {
-    type: String,
-    required: true
-  },
-  read: {
-    type: Boolean,
-    default: false
-  },
-  type: {
-    type: String,
-    enum: ['success', 'info', 'achievement', 'alert'],
-    default: 'info'
-  },
-  createdAt: {
-    type: Date,
-    default: Date.now
+
+  async create(data) {
+    const newNotif = {
+      ...data,
+      read: false,
+      createdAt: new Date().toISOString()
+    };
+    const docRef = await db.collection('notifications').add(newNotif);
+    return { id: docRef.id, _id: docRef.id, ...newNotif };
   }
-});
+};
 
-const Notification = mongoose.model('Notification', notificationSchema);
 export default Notification;

@@ -2,6 +2,8 @@ import React, { useState, useEffect } from 'react';
 import { Link } from 'react-router-dom';
 import { useAuth } from '../context/AuthContext';
 import api from '../utils/api';
+import { db } from '../lib/firebase';
+import { collection, onSnapshot } from 'firebase/firestore';
 import {
   Gift, Star, Users, TrendingUp, Leaf, Award, Zap, Clock,
   CheckCircle2, Circle, ChevronRight, Plus, BarChart2,
@@ -19,6 +21,8 @@ const STATUS_STEPS = [
 // Map backend donation status → step index
 function statusToStep(status) {
   switch (status) {
+    case 'Pending':
+    case 'pending':
     case 'available': return 1;   // submitted + notified
     case 'claimed':   return 2;   // + accepted
     case 'completed': return 3;   // + collected
@@ -115,12 +119,32 @@ function StatusTimeline({ donation }) {
   );
 }
 
+// Safe Date conversion helper
+function parseSafeDate(value) {
+  if (!value) return null;
+  try {
+    let d = null;
+    if (typeof value?.toDate === 'function') {
+      d = value.toDate();
+    } else if (value instanceof Date) {
+      d = value;
+    } else if (typeof value === 'object' && typeof value.seconds === 'number') {
+      d = new Date(value.seconds * 1000);
+    } else if (typeof value === 'string' || typeof value === 'number') {
+      d = new Date(value);
+    }
+    return d && !isNaN(d.getTime()) ? d : null;
+  } catch (e) {
+    return null;
+  }
+}
+
 // Expiry countdown calculation helper
 function getExpiryCountdown(expiryTime) {
   if (!expiryTime) return 'No expiry set';
-  const now = new Date();
-  const exp = new Date(expiryTime);
-  const diffMs = exp - now;
+  const exp = parseSafeDate(expiryTime);
+  if (!exp) return 'No expiry set';
+  const diffMs = exp.getTime() - Date.now();
   if (diffMs <= 0) return 'Expired';
   
   const diffHours = Math.floor(diffMs / (1000 * 60 * 60));
@@ -134,7 +158,7 @@ function getExpiryCountdown(expiryTime) {
 
 // ─── Main page ────────────────────────────────────────────────────────────────
 export default function DonorPortal() {
-  const { user } = useAuth();
+  const { user, getUserDisplayName } = useAuth();
   const [donations, setDonations]   = useState([]);
   const [stats, setStats]           = useState(null);
   const [loading,   setLoading]     = useState(true);
@@ -143,30 +167,42 @@ export default function DonorPortal() {
   const [typeFilter, setTypeFilter] = useState('all');
 
   useEffect(() => {
-    const load = async () => {
-      setLoading(true);
-      setError('');
-      try {
-        const [donationsRes, statsRes] = await Promise.all([
-          api.get('/donations'),
-          api.get('/donations/stats')
-        ]);
-        setDonations(donationsRes.data);
-        setStats(statsRes.data);
-      } catch (err) {
-        setError('Failed to fetch donations from MongoDB. Database connection could be offline.');
-        setDonations([]);
-      } finally {
-        setLoading(false);
-      }
-    };
-    load();
-  }, []);
+    // Real-time listener for donations collection
+    const unsub = onSnapshot(collection(db, 'donations'), (snapshot) => {
+      const docs = snapshot.docs.map((doc) => ({ id: doc.id, _id: doc.id, ...doc.data() }));
+      setDonations(docs);
+      
+      const currentDonorId = user?.uid || user?._id || user?.id;
+      const myDocs = docs.filter(d => {
+        const donorId = d.donorId || d.donor?._id || d.donor?.id || d.donor;
+        return donorId && String(donorId) === String(currentDonorId);
+      });
+
+      const totalDonations = myDocs.length;
+      const totalMeals = myDocs.reduce((acc, d) => {
+        const match = String(d.quantity || '').match(/(\d+(\.\d+)?)/);
+        return acc + (match ? parseFloat(match[0]) : 0);
+      }, 0);
+      const activeMissions = myDocs.filter(d => ['available', 'claimed', 'Pending', 'pending', 'Accepted'].includes(d.status)).length;
+      const uniqueClaimers = new Set(myDocs.filter(d => d.claimedBy || d.assignedNgoId).map(d => typeof d.claimedBy === 'object' ? (d.claimedBy?.name || d.claimedBy?.organization || d.claimedBy?._id) : (d.claimedBy || d.assignedNgoId)));
+      const ngosHelped = uniqueClaimers.size;
+      const wastePreventedKg = parseFloat((totalMeals * 0.4).toFixed(1));
+      const co2PreventedKg = parseFloat((wastePreventedKg * 2.8).toFixed(1));
+
+      setStats({ totalDonations, totalMeals, activeMissions, ngosHelped, wastePreventedKg, co2PreventedKg });
+      setLoading(false);
+    }, (error) => {
+      console.error('Error listening to donations:', error);
+      setError('Failed to load donations in real time.');
+      setLoading(false);
+    });
+    return () => unsub();
+  }, [user]);
 
   // ── Computed stats ──────────────────────────────────────────────────────────
   const myDonations = donations.filter(d => {
-    const donorId = d.donor?._id || d.donor;
-    return donorId && String(donorId) === String(user?._id || user?.id);
+    const donorId = d.donorId || d.donor?._id || d.donor?.id || d.donor;
+    return donorId && String(donorId) === String(user?.uid || user?._id || user?.id);
   });
 
   const filteredDonations = myDonations.filter(d => {
@@ -176,23 +212,30 @@ export default function DonorPortal() {
     return statusMatch && typeMatch;
   });
 
-  const totalDonations = stats?.totalDonations || 0;
-  const totalMeals = stats?.totalMeals || 0;
-  const ngosHelped   = stats?.ngosHelped || 0;
+  const totalDonations = myDonations.length;
+  const totalMeals = myDonations.reduce((acc, d) => {
+    const match = String(d.quantity || '').match(/(\d+(\.\d+)?)/);
+    return acc + (match ? parseFloat(match[0]) : 0);
+  }, 0);
+  const uniqueClaimers = new Set(myDonations.filter(d => d.claimedBy || d.assignedNgoId).map(d => typeof d.claimedBy === 'object' ? (d.claimedBy?.name || d.claimedBy?.organization || d.claimedBy?._id) : (d.claimedBy || d.assignedNgoId)));
+  const ngosHelped   = uniqueClaimers.size;
   const impactScore  = Math.min(100, Math.round(totalMeals / 5 + ngosHelped * 8));
-  const wasteKg      = stats?.wastePreventedKg || 0;
-  const co2Offset    = stats?.co2PreventedKg || 0;
+  const wasteKg      = (totalMeals * 0.4).toFixed(1);
+  const co2Offset    = (parseFloat(wasteKg) * 2.8).toFixed(1);
   const peopleHelped = Math.round(totalMeals / 2.5);
   const recentDonations = [...filteredDonations].sort((a,b) => new Date(b.createdAt) - new Date(a.createdAt));
   const latestDonation  = myDonations.length > 0 ? [...myDonations].sort((a,b) => new Date(b.createdAt) - new Date(a.createdAt))[0] : null;
   const badges          = buildBadges(myDonations);
 
   const statusColors = {
+    Pending:   'bg-emerald-500/10 text-emerald-600 border-emerald-500/25',
+    pending:   'bg-emerald-500/10 text-emerald-600 border-emerald-500/25',
     available: 'bg-emerald-500/10 text-emerald-600 border-emerald-500/25',
     claimed:   'bg-blue-500/10 text-blue-600 border-blue-500/25',
-    completed: 'bg-slate-500/10 text-slate-600 border-slate-500/25',
+    completed: 'bg-[#059669]/10 text-[#059669] border-[#059669]/25',
+    expired:   'bg-red-500/10 text-red-500 border-red-500/25',
   };
-  const statusLabels = { available: 'Broadcasting', claimed: 'Claimed', completed: 'Completed' };
+  const statusLabels = { Pending: 'Pending', pending: 'Pending', available: 'Broadcasting', claimed: 'Claimed', completed: 'Completed', expired: 'Expired' };
 
   return (
     <div className="flex-1 bg-[#F8FAFC] py-10 px-4 sm:px-6 md:px-8 max-w-7xl mx-auto w-full flex flex-col gap-10 text-slate-800">
@@ -208,7 +251,7 @@ export default function DonorPortal() {
             My <span className="text-[#059669]">Donor Portal</span>
           </h1>
           <p className="text-slate-500 text-sm">
-            Welcome back, <span className="font-bold text-slate-700">{user?.name}</span>. Track your impact and manage your donations.
+            Welcome back, <span className="font-bold text-slate-700">{getUserDisplayName ? getUserDisplayName(user) : (user?.displayName || user?.name || user?.fullName || 'User')}</span>. Track your impact and manage your donations.
           </p>
         </div>
         <Link

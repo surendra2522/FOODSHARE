@@ -5,14 +5,14 @@ import { useToast } from '../context/ToastContext';
 import {
   Menu, X, LogOut, LayoutDashboard, Gift, HandHelping,
   Utensils, BarChart2, LogIn, UserPlus, Star, Bell,
-  ChevronDown, User, Settings, ClipboardList, AlertCircle, TrendingUp, Trophy, Award
+  ChevronDown, User, Settings, ClipboardList, AlertCircle, TrendingUp, Trophy, Award, Activity
 } from 'lucide-react';
 
-// ─── Notifications ───────────────────────────────────────────────────────
-const MOCK_NOTIFICATIONS = [];
+import { db } from '../lib/firebase';
+import { collection, onSnapshot, updateDoc, doc } from 'firebase/firestore';
 
 export default function Navbar() {
-  const { user, logout } = useAuth();
+  const { user, logout, getUserDisplayName } = useAuth();
   const { addToast } = useToast();
   const navigate = useNavigate();
   const location = useLocation();
@@ -20,12 +20,57 @@ export default function Navbar() {
   const [mobileOpen, setMobileOpen]   = useState(false);
   const [profileOpen, setProfileOpen] = useState(false);
   const [notifOpen, setNotifOpen]     = useState(false);
-  const [notifications, setNotifications] = useState(MOCK_NOTIFICATIONS);
+  const [notifications, setNotifications] = useState([]);
 
   const profileRef = useRef(null);
   const notifRef   = useRef(null);
 
-  const unreadCount = notifications.filter(n => !n.read).length;
+  const navDisplayName = getUserDisplayName ? getUserDisplayName(user) : (user?.displayName || user?.name || user?.fullName || 'User');
+
+  // Safe Date conversion helper
+  const parseSafeDate = (value) => {
+    if (!value) return null;
+    try {
+      let d = null;
+      if (typeof value?.toDate === 'function') {
+        d = value.toDate();
+      } else if (value instanceof Date) {
+        d = value;
+      } else if (typeof value === 'object' && typeof value.seconds === 'number') {
+        d = new Date(value.seconds * 1000);
+      } else if (typeof value === 'string' || typeof value === 'number') {
+        d = new Date(value);
+      }
+      return d && !isNaN(d.getTime()) ? d : null;
+    } catch (e) {
+      return null;
+    }
+  };
+
+  // Real-time Firestore notifications listener
+  useEffect(() => {
+    if (!user) {
+      setNotifications([]);
+      return;
+    }
+
+    const unsub = onSnapshot(collection(db, 'notifications'), (snapshot) => {
+      const list = snapshot.docs
+        .map(d => ({ id: d.id, _id: d.id, ...d.data() }))
+        .filter(n => n.userId === user.uid || n.userId === 'all' || (n.userId === 'ngo' && user.role === 'charity'))
+        .sort((a, b) => {
+          const dateA = parseSafeDate(a.createdAt)?.getTime() || 0;
+          const dateB = parseSafeDate(b.createdAt)?.getTime() || 0;
+          return dateB - dateA;
+        });
+
+      setNotifications(list);
+    }, (err) => console.error('Notifications listener error:', err));
+
+    return () => unsub();
+  }, [user]);
+
+  const unreadCount = notifications.filter(n => !n.isRead && !n.read).length;
 
   const isHome = [
     '/', '/login', '/register', '/analytics', '/dashboard',
@@ -48,14 +93,31 @@ export default function Navbar() {
   // Close mobile menu on route change
   useEffect(() => { setMobileOpen(false); }, [location.pathname]);
 
-  const markAllRead = () => setNotifications(prev => prev.map(n => ({ ...n, read: true })));
+  const markAllRead = async () => {
+    try {
+      const unreadList = notifications.filter(n => !n.isRead && !n.read);
+      for (const item of unreadList) {
+        await updateDoc(doc(db, 'notifications', item.id), { isRead: true, read: true });
+      }
+      setNotifications(prev => prev.map(n => ({ ...n, isRead: true, read: true })));
+    } catch (e) {
+      console.error('Error marking all as read:', e);
+    }
+  };
+
+  const markSingleRead = async (id) => {
+    try {
+      await updateDoc(doc(db, 'notifications', id), { isRead: true, read: true });
+    } catch (e) {
+      console.error('Error marking notification as read:', e);
+    }
+  };
 
   const navLinks = [
     { name: 'Dashboard',    path: '/dashboard',    icon: LayoutDashboard, show: !!user && user.role !== 'admin' },
     { name: 'Admin Console',path: '/admin/dashboard', icon: LayoutDashboard, show: !!user && user.role === 'admin' },
     { name: 'Donate Food',  path: '/donate',       icon: Gift,            show: user?.role === 'donor' },
     { name: 'My Donations', path: '/donor-portal', icon: ClipboardList,   show: user?.role === 'donor' },
-
     { name: 'Platform Impact', path: '/impact',       icon: TrendingUp,      show: !!user && user.role !== 'admin' },
   ];
 
@@ -181,18 +243,31 @@ export default function Navbar() {
                     )}
                   </div>
                   <div className="flex flex-col divide-y divide-slate-50 max-h-72 overflow-y-auto">
-                    {notifications.map(n => (
-                      <div key={n.id} className={`px-4 py-3 flex gap-3 items-start transition hover:bg-slate-50 ${!n.read ? 'bg-emerald-50/30' : ''}`}>
-                        <span className={`mt-0.5 text-[9px] font-extrabold uppercase tracking-wider px-2 py-0.5 rounded-md border flex-shrink-0 ${notifTypeColor(n.type)}`}>
-                          {n.type}
-                        </span>
-                        <div className="flex flex-col gap-0.5 flex-1 min-w-0">
-                          <p className="text-xs text-slate-700 font-medium leading-snug">{n.text}</p>
-                          <span className="text-[10px] text-slate-400">{n.time}</span>
+                    {notifications.map(n => {
+                      const isUnread = !n.isRead && !n.read;
+                      return (
+                        <div 
+                          key={n.id} 
+                          onClick={() => markSingleRead(n.id)}
+                          className={`px-4 py-3 flex gap-3 items-start transition hover:bg-slate-50 cursor-pointer ${isUnread ? 'bg-emerald-50/40' : ''}`}
+                        >
+                          <span className={`mt-0.5 text-[9px] font-extrabold uppercase tracking-wider px-2 py-0.5 rounded-md border flex-shrink-0 ${notifTypeColor(n.type)}`}>
+                            {n.type || 'info'}
+                          </span>
+                          <div className="flex flex-col gap-0.5 flex-1 min-w-0">
+                            {n.title && <p className="text-xs text-slate-900 font-bold leading-tight">{n.title}</p>}
+                            <p className="text-xs text-slate-600 font-medium leading-snug">{n.message || n.text}</p>
+                            <span className="text-[10px] text-slate-400">
+                              {(() => {
+                                const parsed = parseSafeDate(n.createdAt);
+                                return parsed ? parsed.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' }) : (n.time || 'Just now');
+                              })()}
+                            </span>
+                          </div>
+                          {isUnread && <span className="w-2 h-2 rounded-full bg-[#059669] flex-shrink-0 mt-1.5" />}
                         </div>
-                        {!n.read && <span className="w-2 h-2 rounded-full bg-[#059669] flex-shrink-0 mt-1.5" />}
-                      </div>
-                    ))}
+                      );
+                    })}
                   </div>
                   {notifications.length === 0 && (
                     <div className="py-10 text-center text-sm text-slate-400">No notifications</div>
@@ -212,10 +287,10 @@ export default function Navbar() {
                 }`}
               >
                 <div className="w-7 h-7 rounded-full bg-[#059669]/20 flex items-center justify-center text-[#059669] text-xs font-extrabold uppercase">
-                  {user.name.charAt(0)}
+                  {navDisplayName.charAt(0)}
                 </div>
                 <div className="text-left hidden lg:block">
-                  <div className={`text-xs font-bold leading-none ${isHome ? 'text-slate-800' : 'text-white'}`}>{user.name}</div>
+                  <div className={`text-xs font-bold leading-none ${isHome ? 'text-slate-800' : 'text-white'}`}>{navDisplayName}</div>
                   <div className="text-[10px] text-slate-400 capitalize mt-0.5">{user.role}</div>
                 </div>
                 <ChevronDown size={14} className={`transition-transform ${profileOpen ? 'rotate-180' : ''} ${isHome ? 'text-slate-500' : 'text-slate-400'}`} />
@@ -226,10 +301,10 @@ export default function Navbar() {
                   {/* User info header */}
                   <div className="px-4 py-3 border-b border-slate-50 flex items-center gap-3">
                     <div className="w-9 h-9 rounded-full bg-[#059669]/20 flex items-center justify-center text-[#059669] text-sm font-extrabold uppercase">
-                      {user.name.charAt(0)}
+                      {navDisplayName.charAt(0)}
                     </div>
                     <div>
-                      <p className="text-xs font-bold text-slate-900">{user.name}</p>
+                      <p className="text-xs font-bold text-slate-900">{navDisplayName}</p>
                       <p className="text-[10px] text-slate-400 capitalize">{user.role} Account</p>
                     </div>
                   </div>
@@ -336,10 +411,10 @@ export default function Navbar() {
               {/* User header */}
               <div className={`mx-2 mb-2 flex items-center gap-3 p-3 rounded-2xl ${isHome ? 'bg-slate-50' : 'bg-white/5'}`}>
                 <div className="w-10 h-10 rounded-full bg-[#059669]/20 flex items-center justify-center text-[#059669] text-sm font-extrabold uppercase">
-                  {user.name.charAt(0)}
+                  {navDisplayName.charAt(0)}
                 </div>
                 <div>
-                  <p className={`text-sm font-bold ${isHome ? 'text-slate-900' : 'text-white'}`}>{user.name}</p>
+                  <p className={`text-sm font-bold ${isHome ? 'text-slate-900' : 'text-white'}`}>{navDisplayName}</p>
                   <p className="text-xs text-slate-400 capitalize">{user.role}</p>
                 </div>
               </div>

@@ -1,0 +1,11 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <!-- FoodShareAI Web Palette Alignment -->
+    <color name="colorPrimary">#059669</color>
+    <color name="colorPrimaryDark">#047857</color>
+    <color name="colorAccent">#10B981</color>
+    
+    <color name="backgroundColorDark">#0F172A</color>
+    <color name="backgroundColorLight">#F8FAFC</color>
+    <color name="status_bar_color">#059669</color>
+</resources>

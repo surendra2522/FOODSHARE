@@ -5,17 +5,44 @@ import { useAuth } from '../context/AuthContext';
 export default function FoodCard({ item, onClaim, loadingId }) {
   const { user } = useAuth();
   
+  // Safe Date conversion helper
+  const parseSafeDate = (value) => {
+    if (!value) return null;
+    try {
+      let d = null;
+      if (typeof value?.toDate === 'function') {
+        d = value.toDate();
+      } else if (value instanceof Date) {
+        d = value;
+      } else if (typeof value === 'object' && typeof value.seconds === 'number') {
+        d = new Date(value.seconds * 1000);
+      } else if (typeof value === 'string' || typeof value === 'number') {
+        d = new Date(value);
+      }
+      return d && !isNaN(d.getTime()) ? d : null;
+    } catch (e) {
+      return null;
+    }
+  };
+
   // Calculate hours left
   const getHoursLeft = (expiryDate) => {
-    const hours = Math.round((new Date(expiryDate) - new Date()) / (1000 * 60 * 60));
+    const exp = parseSafeDate(expiryDate);
+    if (!exp) return 'No expiry set';
+    const hours = Math.round((exp.getTime() - Date.now()) / (1000 * 60 * 60));
     return hours > 0 ? `${hours} hrs left` : 'Expired';
   };
 
   const getStatusColor = (status) => {
     switch (status) {
+      case 'Pending':
       case 'available': return 'bg-emerald-500/10 text-emerald-400 border border-emerald-500/20';
+      case 'Accepted':
       case 'claimed': return 'bg-amber-500/10 text-amber-400 border border-amber-500/20';
+      case 'Completed':
       case 'completed': return 'bg-blue-500/10 text-blue-400 border border-blue-500/20';
+      case 'Cancelled':
+      case 'expired': return 'bg-rose-500/10 text-rose-400 border border-rose-500/20';
       default: return 'bg-slate-500/10 text-slate-400 border border-white/5';
     }
   };
@@ -23,8 +50,10 @@ export default function FoodCard({ item, onClaim, loadingId }) {
   // Generate a mock matching score based on distance and urgency for aesthetic effect
   const getAiScore = () => {
     if (item.aiMatchScore) return item.aiMatchScore;
-    const score = Math.floor(Math.random() * 15) + 85; // 85% to 99%
-    return score;
+    const str = String(item.id || item._id || item.title || 'match');
+    let hash = 0;
+    for (let i = 0; i < str.length; i++) hash += str.charCodeAt(i);
+    return 85 + (hash % 15);
   };
 
   return (
@@ -82,7 +111,7 @@ export default function FoodCard({ item, onClaim, loadingId }) {
       </div>
 
       {/* Action Button */}
-      {user && user.role === 'charity' && item.status === 'available' && (
+      {user && user.role === 'charity' && (item.status === 'available' || item.status === 'Pending') && (
         <button
           onClick={() => onClaim(item._id)}
           disabled={loadingId === item._id}

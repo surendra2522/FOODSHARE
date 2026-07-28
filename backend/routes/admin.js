@@ -1,7 +1,6 @@
 import express from 'express';
-import mongoose from 'mongoose';
 import PDFDocument from 'pdfkit';
-import { createObjectCsvStringifier } from 'csv-writer';
+import db from '../config/db.js';
 import User from '../models/User.js';
 import Donation from '../models/Donation.js';
 import Announcement from '../models/Announcement.js';
@@ -11,14 +10,37 @@ import { getGlobalStats, calculateImpact } from '../services/analyticsService.js
 const router = express.Router();
 
 // --- PUBLIC ROUTE FOR ANNOUNCEMENTS ---
-// Get public announcements (unprotected or accessible by logged in users - let's place it before admin middleware)
 router.get('/announcements/public', async (req, res) => {
   try {
-    const announcements = await Announcement.find()
-      .populate('createdBy', 'name')
-      .sort({ createdAt: -1 })
-      .limit(10);
-    res.json(announcements);
+    const announcements = await Announcement.find();
+    const users = await User.find();
+    const userMap = new Map();
+    users.forEach(u => userMap.set(String(u.id || u._id), u));
+
+    const parseSafeDate = (val) => {
+      if (!val) return null;
+      if (typeof val?.toDate === 'function') return val.toDate();
+      if (val instanceof Date) return val;
+      if (typeof val === 'object' && typeof val.seconds === 'number') return new Date(val.seconds * 1000);
+      const dt = new Date(val);
+      return !isNaN(dt.getTime()) ? dt : null;
+    };
+
+    const formatted = announcements.map(a => {
+      const creator = userMap.get(String(a.createdBy || ''));
+      return {
+        ...a,
+        createdBy: creator ? { name: creator.name, email: creator.email } : { name: 'Admin' }
+      };
+    })
+    .sort((a, b) => {
+      const dateA = parseSafeDate(a.createdAt)?.getTime() || 0;
+      const dateB = parseSafeDate(b.createdAt)?.getTime() || 0;
+      return dateB - dateA;
+    })
+    .slice(0, 10);
+
+    res.json(formatted);
   } catch (error) {
     console.error('[DATABASE ERROR] Failed to fetch public announcements:', error);
     res.status(500).json([]);
@@ -36,19 +58,23 @@ router.use(authorize('admin'));
 router.get('/users', async (req, res) => {
   const { search, role } = req.query;
   try {
-    let query = {};
+    let users = await User.find();
     if (role && role !== 'all') {
-      query.role = role;
+      users = users.filter(u => u.role === role);
     }
     if (search) {
-      query.$or = [
-        { name: { $regex: search, $options: 'i' } },
-        { email: { $regex: search, $options: 'i' } },
-        { organization: { $regex: search, $options: 'i' } }
-      ];
+      const s = search.toLowerCase();
+      users = users.filter(u =>
+        (u.name && u.name.toLowerCase().includes(s)) ||
+        (u.email && u.email.toLowerCase().includes(s)) ||
+        (u.organization && u.organization.toLowerCase().includes(s))
+      );
     }
-    const users = await User.find(query).select('-password');
-    res.json(users);
+    const sanitized = users.map(u => {
+      const { password, ...rest } = u;
+      return rest;
+    });
+    res.json(sanitized);
   } catch (error) {
     res.status(500).json({ message: 'Server error fetching users', error: error.message });
   }
@@ -57,38 +83,19 @@ router.get('/users', async (req, res) => {
 // @desc    Update user status and roles
 // @route   PUT /api/admin/users/:id
 router.put('/users/:id', async (req, res) => {
-  const { 
-    name, email, role, isActive, isSuspended, 
-    ngoVerificationStatus, ngoDocumentUrl, ngoDocumentName,
-    organization, address 
-  } = req.body;
-  
+  const updateData = req.body;
   try {
     const user = await User.findById(req.params.id);
     if (!user) {
       return res.status(404).json({ message: 'User not found' });
     }
     
-    // Update fields if provided
-    if (name !== undefined) user.name = name;
-    if (email !== undefined) user.email = email;
-    if (role !== undefined) user.role = role;
-    if (isActive !== undefined) user.isActive = isActive;
-    if (isSuspended !== undefined) {
-      user.isSuspended = isSuspended;
-      // If suspended, also make inactive
-      if (isSuspended) {
-        user.isActive = false;
-      }
+    if (updateData.isSuspended) {
+      updateData.isActive = false;
     }
-    if (ngoVerificationStatus !== undefined) user.ngoVerificationStatus = ngoVerificationStatus;
-    if (ngoDocumentUrl !== undefined) user.ngoDocumentUrl = ngoDocumentUrl;
-    if (ngoDocumentName !== undefined) user.ngoDocumentName = ngoDocumentName;
-    if (organization !== undefined) user.organization = organization;
-    if (address !== undefined) user.address = address;
 
-    await user.save();
-    res.json({ success: true, user });
+    const updated = await User.findByIdAndUpdate(req.params.id, updateData);
+    res.json({ success: true, user: updated });
   } catch (error) {
     res.status(500).json({ message: 'Server error updating user', error: error.message });
   }
@@ -102,11 +109,12 @@ router.delete('/users/:id', async (req, res) => {
     if (!user) {
       return res.status(404).json({ message: 'User not found' });
     }
-    // Prevent self-deletion
-    if (user._id.toString() === req.user._id.toString()) {
+    const currentAdminId = String(req.user.id || req.user._id || '');
+    const targetUserId = String(user.id || user._id || '');
+    if (currentAdminId === targetUserId) {
       return res.status(400).json({ message: 'Admins cannot delete themselves' });
     }
-    await User.findByIdAndDelete(req.params.id);
+    await db.collection('users').doc(req.params.id).delete();
     res.json({ success: true, message: 'User deleted successfully' });
   } catch (error) {
     res.status(500).json({ message: 'Server error deleting user', error: error.message });
@@ -119,11 +127,22 @@ router.delete('/users/:id', async (req, res) => {
 // @route   GET /api/admin/donations
 router.get('/donations', async (req, res) => {
   try {
-    const donations = await Donation.find()
-      .populate('donor', 'name email organization')
-      .populate('claimedBy', 'name email organization')
-      .sort({ createdAt: -1 });
-    res.json(donations);
+    const donations = await Donation.find();
+    const users = await User.find();
+    const userMap = new Map();
+    users.forEach(u => userMap.set(String(u.id || u._id), u));
+
+    const formatted = donations.map(d => {
+      const donorObj = userMap.get(String(d.donorId || d.donor || ''));
+      const claimedObj = userMap.get(String(d.claimedBy || d.assignedNgoId || ''));
+      return {
+        ...d,
+        donor: donorObj ? { _id: donorObj.id || donorObj._id, name: donorObj.name, email: donorObj.email, organization: donorObj.organization } : null,
+        claimedBy: claimedObj ? { _id: claimedObj.id || claimedObj._id, name: claimedObj.name, email: claimedObj.email, organization: claimedObj.organization } : null
+      };
+    }).sort((a, b) => new Date(b.createdAt || 0) - new Date(a.createdAt || 0));
+
+    res.json(formatted);
   } catch (error) {
     res.status(500).json({ message: 'Server error fetching donations', error: error.message });
   }
@@ -134,13 +153,11 @@ router.get('/donations', async (req, res) => {
 router.put('/donations/:id/status', async (req, res) => {
   const { status } = req.body;
   try {
-    const donation = await Donation.findById(req.params.id);
-    if (!donation) {
+    const updated = await Donation.findByIdAndUpdate(req.params.id, { status, updatedAt: new Date().toISOString() });
+    if (!updated) {
       return res.status(404).json({ message: 'Donation not found' });
     }
-    donation.status = status;
-    await donation.save();
-    res.json({ success: true, donation });
+    res.json({ success: true, donation: updated });
   } catch (error) {
     res.status(500).json({ message: 'Server error updating donation status', error: error.message });
   }
@@ -151,15 +168,18 @@ router.put('/donations/:id/status', async (req, res) => {
 router.post('/donations/flag-expired', async (req, res) => {
   try {
     const now = new Date();
-    // Find all available donations that have passed their expiry time
-    const result = await Donation.updateMany(
-      { status: 'available', expiryTime: { $lt: now } },
-      { status: 'expired' }
-    );
+    const donations = await Donation.find();
+    let modifiedCount = 0;
+    for (const d of donations) {
+      if (d.status === 'available' && d.expiryTime && new Date(d.expiryTime) < now) {
+        await Donation.findByIdAndUpdate(d.id || d._id, { status: 'expired', updatedAt: now.toISOString() });
+        modifiedCount++;
+      }
+    }
     res.json({ 
       success: true, 
-      message: `Successfully flagged ${result.modifiedCount} expired donations.`,
-      modifiedCount: result.modifiedCount 
+      message: `Successfully flagged ${modifiedCount} expired donations.`,
+      modifiedCount 
     });
   } catch (error) {
     res.status(500).json({ message: 'Server error flagging expired donations', error: error.message });
@@ -170,10 +190,6 @@ router.post('/donations/flag-expired', async (req, res) => {
 // @route   DELETE /api/admin/donations/:id
 router.delete('/donations/:id', async (req, res) => {
   try {
-    const donation = await Donation.findById(req.params.id);
-    if (!donation) {
-      return res.status(404).json({ message: 'Donation not found' });
-    }
     await Donation.findByIdAndDelete(req.params.id);
     res.json({ success: true, message: 'Donation listing deleted successfully' });
   } catch (error) {
@@ -187,11 +203,23 @@ router.delete('/donations/:id', async (req, res) => {
 // @route   GET /api/admin/requests
 router.get('/requests', async (req, res) => {
   try {
-    const requests = await Donation.find({ status: { $in: ['claimed', 'completed'] } })
-      .populate('donor', 'name email organization')
-      .populate('claimedBy', 'name email organization')
-      .sort({ updatedAt: -1 });
-    res.json(requests);
+    const donations = await Donation.find();
+    const requests = donations.filter(d => ['claimed', 'Accepted', 'NGO Accepted', 'Completed', 'completed', 'Delivered'].includes(d.status));
+    const users = await User.find();
+    const userMap = new Map();
+    users.forEach(u => userMap.set(String(u.id || u._id), u));
+
+    const formatted = requests.map(d => {
+      const donorObj = userMap.get(String(d.donorId || d.donor || ''));
+      const claimedObj = userMap.get(String(d.claimedBy || d.assignedNgoId || ''));
+      return {
+        ...d,
+        donor: donorObj ? { _id: donorObj.id || donorObj._id, name: donorObj.name, email: donorObj.email, organization: donorObj.organization } : null,
+        claimedBy: claimedObj ? { _id: claimedObj.id || claimedObj._id, name: claimedObj.name, email: claimedObj.email, organization: claimedObj.organization } : null
+      };
+    }).sort((a, b) => new Date(b.updatedAt || b.createdAt || 0) - new Date(a.updatedAt || a.createdAt || 0));
+
+    res.json(formatted);
   } catch (error) {
     res.status(500).json({ message: 'Server error fetching requests', error: error.message });
   }
@@ -201,14 +229,13 @@ router.get('/requests', async (req, res) => {
 // @route   PUT /api/admin/requests/:id/cancel
 router.put('/requests/:id/cancel', async (req, res) => {
   try {
-    const donation = await Donation.findById(req.params.id);
-    if (!donation) {
-      return res.status(404).json({ message: 'Request not found' });
-    }
-    donation.status = 'available';
-    donation.claimedBy = undefined;
-    await donation.save();
-    res.json({ success: true, donation });
+    const updated = await Donation.findByIdAndUpdate(req.params.id, {
+      status: 'Pending',
+      claimedBy: null,
+      assignedNgoId: null,
+      updatedAt: new Date().toISOString()
+    });
+    res.json({ success: true, donation: updated });
   } catch (error) {
     res.status(500).json({ message: 'Server error updating request', error: error.message });
   }
@@ -220,10 +247,20 @@ router.put('/requests/:id/cancel', async (req, res) => {
 // @route   GET /api/admin/announcements
 router.get('/announcements', async (req, res) => {
   try {
-    const announcements = await Announcement.find()
-      .populate('createdBy', 'name email')
-      .sort({ createdAt: -1 });
-    res.json(announcements);
+    const list = await Announcement.find();
+    const users = await User.find();
+    const userMap = new Map();
+    users.forEach(u => userMap.set(String(u.id || u._id), u));
+
+    const formatted = list.map(a => {
+      const creator = userMap.get(String(a.createdBy || ''));
+      return {
+        ...a,
+        createdBy: creator ? { name: creator.name, email: creator.email } : { name: 'Admin' }
+      };
+    }).sort((a, b) => new Date(b.createdAt || 0) - new Date(a.createdAt || 0));
+
+    res.json(formatted);
   } catch (error) {
     res.status(500).json({ message: 'Server error fetching announcements', error: error.message });
   }
@@ -239,7 +276,7 @@ router.post('/announcements', async (req, res) => {
       content,
       type: type || 'info',
       targetAudience: targetAudience || 'all',
-      createdBy: req.user._id,
+      createdBy: String(req.user.id || req.user._id || ''),
     });
     res.status(201).json({ success: true, announcement });
   } catch (error) {
@@ -251,11 +288,7 @@ router.post('/announcements', async (req, res) => {
 // @route   DELETE /api/admin/announcements/:id
 router.delete('/announcements/:id', async (req, res) => {
   try {
-    const announcement = await Announcement.findById(req.params.id);
-    if (!announcement) {
-      return res.status(404).json({ message: 'Announcement not found' });
-    }
-    await Announcement.findByIdAndDelete(req.params.id);
+    await db.collection('announcements').doc(req.params.id).delete();
     res.json({ success: true, message: 'Announcement deleted successfully' });
   } catch (error) {
     res.status(500).json({ message: 'Server error deleting announcement', error: error.message });
@@ -268,79 +301,83 @@ router.delete('/announcements/:id', async (req, res) => {
 // @route   GET /api/admin/analytics
 router.get('/analytics', async (req, res) => {
   try {
-    const totalUsers = await User.countDocuments();
-    const donorCount = await User.countDocuments({ role: 'donor' });
-    const charityCount = await User.countDocuments({ role: 'charity' });
-    const adminCount = await User.countDocuments({ role: 'admin' });
+    const users = await User.find();
+    const donations = await Donation.find();
 
-    const availableDonations = await Donation.countDocuments({ status: 'available' });
-    const claimedDonations = await Donation.countDocuments({ status: 'claimed' });
-    const completedDonations = await Donation.countDocuments({ status: 'completed' });
-    const expiredDonations = await Donation.countDocuments({ status: 'expired' });
+    const totalUsers = users.length;
+    const donorCount = users.filter(u => u.role === 'donor').length;
+    const charityCount = users.filter(u => u.role === 'charity' || u.role === 'ngo').length;
+    const adminCount = users.filter(u => u.role === 'admin').length;
+
+    const availableDonations = donations.filter(d => ['available', 'Pending', 'pending', 'Posted', 'AI Verified'].includes(d.status)).length;
+    const claimedDonations = donations.filter(d => ['claimed', 'Accepted', 'NGO Accepted', 'Picked Up', 'In Transit'].includes(d.status)).length;
+    const completedDonations = donations.filter(d => ['completed', 'Completed', 'Delivered'].includes(d.status)).length;
+    const expiredDonations = donations.filter(d => d.status === 'expired' || d.status === 'Cancelled').length;
 
     const globalStats = await getGlobalStats();
 
-    // Generate monthly donations aggregation
-    let monthlyDonations = [];
-    try {
-      const grouped = await Donation.aggregate([
-        {
-          $group: {
-            _id: { $month: "$createdAt" },
-            count: { $sum: 1 }
-          }
-        },
-        { $sort: { "_id": 1 } }
-      ]);
-      const months = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
-      monthlyDonations = grouped.map(g => ({
-        name: months[g._id - 1] || `Month ${g._id}`,
-        donations: g.count
-      }));
-    } catch (aggErr) {
-      console.warn('DB aggregation for monthly trend failed.');
-    }
+    // Generate monthly donations aggregation in JS
+    const monthCounts = {};
+    const months = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
+    donations.forEach(d => {
+      if (d.createdAt) {
+        const m = new Date(d.createdAt).getMonth();
+        if (!isNaN(m)) {
+          const monthName = months[m];
+          monthCounts[monthName] = (monthCounts[monthName] || 0) + 1;
+        }
+      }
+    });
+
+    const monthlyDonations = Object.keys(monthCounts).map(name => ({
+      name,
+      donations: monthCounts[name]
+    }));
 
     // Top Donors list
-    let topDonors = [];
-    try {
-      const donorAgg = await Donation.aggregate([
-        { $group: { _id: "$donor", count: { $sum: 1 } } },
-        { $sort: { count: -1 } },
-        { $limit: 5 }
-      ]);
-      const populatedDonors = await User.populate(donorAgg, { path: "_id", select: "name email organization" });
-      topDonors = populatedDonors.map(d => ({
-        id: d._id?._id || 'unknown',
-        name: d._id?.name || 'Anonymous',
-        email: d._id?.email || '',
-        organization: d._id?.organization || 'Individual',
-        donationsCount: d.count
-      }));
-    } catch (aggErr) {
-      console.warn('DB aggregation for top donors failed.');
-    }
+    const donorCounts = {};
+    donations.forEach(d => {
+      const dId = String(d.donorId || d.donor || '');
+      if (dId) donorCounts[dId] = (donorCounts[dId] || 0) + 1;
+    });
+
+    const userMap = new Map();
+    users.forEach(u => userMap.set(String(u.id || u._id), u));
+
+    const topDonors = Object.keys(donorCounts)
+      .map(id => {
+        const u = userMap.get(id);
+        return {
+          id,
+          name: u?.name || 'Anonymous Donor',
+          email: u?.email || '',
+          organization: u?.organization || 'Individual',
+          donationsCount: donorCounts[id]
+        };
+      })
+      .sort((a, b) => b.donationsCount - a.donationsCount)
+      .slice(0, 5);
 
     // Most Active NGOs
-    let activeNGOs = [];
-    try {
-      const ngoAgg = await Donation.aggregate([
-        { $match: { claimedBy: { $ne: null } } },
-        { $group: { _id: "$claimedBy", count: { $sum: 1 } } },
-        { $sort: { count: -1 } },
-        { $limit: 5 }
-      ]);
-      const populatedNGOs = await User.populate(ngoAgg, { path: "_id", select: "name email organization" });
-      activeNGOs = populatedNGOs.map(n => ({
-        id: n._id?._id || 'unknown',
-        name: n._id?.name || 'NGO Partner',
-        email: n._id?.email || '',
-        organization: n._id?.organization || 'Charity Org',
-        claimsCount: n.count
-      }));
-    } catch (aggErr) {
-      console.warn('DB aggregation for top NGOs failed.');
-    }
+    const ngoCounts = {};
+    donations.forEach(d => {
+      const ngoId = String(d.claimedBy || d.assignedNgoId || '');
+      if (ngoId) ngoCounts[ngoId] = (ngoCounts[ngoId] || 0) + 1;
+    });
+
+    const activeNGOs = Object.keys(ngoCounts)
+      .map(id => {
+        const u = userMap.get(id);
+        return {
+          id,
+          name: u?.name || 'NGO Partner',
+          email: u?.email || '',
+          organization: u?.organization || 'Charity Org',
+          claimsCount: ngoCounts[id]
+        };
+      })
+      .sort((a, b) => b.claimsCount - a.claimsCount)
+      .slice(0, 5);
 
     res.json({
       users: { total: totalUsers, donors: donorCount, NGOs: charityCount, admins: adminCount },
@@ -360,6 +397,7 @@ router.get('/analytics', async (req, res) => {
       activeNGOs
     });
   } catch (error) {
+    console.error('Error computing admin analytics:', error);
     res.status(500).json({ message: 'Server error computing stats', error: error.message });
   }
 });
@@ -373,28 +411,16 @@ router.get('/system', async (req, res) => {
   const sysUptime = process.uptime();
   const memoryUsed = process.memoryUsage();
 
-  // Real MongoDB connection state
-  const dbStateMap = {
-    0: 'Disconnected',
-    1: 'Connected',
-    2: 'Connecting',
-    3: 'Disconnecting',
-  };
-  const dbState = mongoose.connection.readyState;
-  const dbStatus = dbStateMap[dbState] || 'Unknown';
-
-  // Measure real DB round-trip latency
+  let dbStatus = 'Connected';
   let dbLatency = 'N/A';
-  let dbLatencyRaw = null;
-  if (dbState === 1) {
-    try {
-      const start = Date.now();
-      await mongoose.connection.db.admin().ping();
-      dbLatencyRaw = Date.now() - start;
-      dbLatency = `${dbLatencyRaw}ms`;
-    } catch {
-      dbLatency = 'Error';
-    }
+  let dbLatencyRaw = 0;
+  try {
+    const start = Date.now();
+    await db.collection('users').limit(1).get();
+    dbLatencyRaw = Date.now() - start;
+    dbLatency = `${dbLatencyRaw}ms`;
+  } catch (err) {
+    dbStatus = 'Error';
   }
 
   res.json({
@@ -409,8 +435,7 @@ router.get('/system', async (req, res) => {
       status: dbStatus,
       latency: dbLatency,
       latencyMs: dbLatencyRaw,
-      stateCode: dbState,
-      uri: process.env.MONGO_URI ? process.env.MONGO_URI.replace(/:\/\/.*@/, '://***@') : 'localhost',
+      engine: 'Firebase Cloud Firestore',
     },
     server: {
       status: 'Healthy',
@@ -427,11 +452,14 @@ router.get('/system', async (req, res) => {
 // @route   GET /api/admin/export/csv
 router.get('/export/csv', async (req, res) => {
   try {
-    const totalUsers = await User.countDocuments();
-    const totalDonors = await User.countDocuments({ role: 'donor' });
-    const totalNGOs = await User.countDocuments({ role: 'charity' });
-    const donations = await Donation.find().populate('donor', 'name organization').populate('claimedBy', 'name organization').sort({ createdAt: -1 });
+    const users = await User.find();
+    const totalDonors = users.filter(u => u.role === 'donor').length;
+    const totalNGOs = users.filter(u => u.role === 'charity' || u.role === 'ngo').length;
     
+    const donations = await Donation.find();
+    const userMap = new Map();
+    users.forEach(u => userMap.set(String(u.id || u._id), u));
+
     const totalDonations = donations.length;
     const impact = calculateImpact(donations);
     const mealsShared = impact.totalMeals;
@@ -449,7 +477,9 @@ router.get('/export/csv', async (req, res) => {
     csvOutput += `ID,Title,Status,Donor,Claimed By,Date\n`;
     
     donations.forEach(d => {
-      csvOutput += `"${d._id}","${d.title}","${d.status}","${d.donor ? d.donor.name : 'Unknown'}","${d.claimedBy ? d.claimedBy.name : 'None'}","${new Date(d.createdAt).toLocaleDateString()}"\n`;
+      const donorObj = userMap.get(String(d.donorId || d.donor || ''));
+      const claimedObj = userMap.get(String(d.claimedBy || d.assignedNgoId || ''));
+      csvOutput += `"${d.id || d._id}","${d.title || ''}","${d.status || ''}","${donorObj ? donorObj.name : 'Unknown'}","${claimedObj ? claimedObj.name : 'None'}","${new Date(d.createdAt || 0).toLocaleDateString()}"\n`;
     });
 
     res.setHeader('Content-Type', 'text/csv');
@@ -464,13 +494,17 @@ router.get('/export/csv', async (req, res) => {
 // @route   GET /api/admin/export/pdf
 router.get('/export/pdf', async (req, res) => {
   try {
-    const totalUsers = await User.countDocuments();
-    const donors = await User.countDocuments({ role: 'donor' });
-    const ngos = await User.countDocuments({ role: 'charity' });
-    const donations = await Donation.find().populate('donor', 'name organization').populate('claimedBy', 'name organization').sort({ createdAt: -1 });
+    const users = await User.find();
+    const totalUsers = users.length;
+    const donors = users.filter(u => u.role === 'donor').length;
+    const ngos = users.filter(u => u.role === 'charity' || u.role === 'ngo').length;
     
+    const donations = await Donation.find();
+    const userMap = new Map();
+    users.forEach(u => userMap.set(String(u.id || u._id), u));
+
     const totalDonations = donations.length;
-    const completedDonations = donations.filter(d => ['claimed', 'completed', 'Delivered'].includes(d.status)).length;
+    const completedDonations = donations.filter(d => ['claimed', 'Accepted', 'NGO Accepted', 'Completed', 'completed', 'Delivered'].includes(d.status)).length;
     const impact = calculateImpact(donations);
     const mealsShared = impact.totalMeals;
     const co2Saved = impact.co2PreventedKg;
@@ -516,7 +550,8 @@ router.get('/export/pdf', async (req, res) => {
     doc.fontSize(10).fillColor('#475569');
     
     donations.slice(0, 10).forEach((d, i) => {
-      doc.text(`${i + 1}. ${d.title} - ${d.status.toUpperCase()} (Donor: ${d.donor?.name || 'Unknown'})`);
+      const donorObj = userMap.get(String(d.donorId || d.donor || ''));
+      doc.text(`${i + 1}. ${d.title} - ${String(d.status).toUpperCase()} (Donor: ${donorObj?.name || 'Unknown'})`);
     });
     
     doc.end();
@@ -528,4 +563,3 @@ router.get('/export/pdf', async (req, res) => {
 });
 
 export default router;
-

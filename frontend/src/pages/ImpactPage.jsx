@@ -94,8 +94,29 @@ export default function ImpactPage() {
     document.body.removeChild(link);
   };
 
+  const parseSafeDate = (value) => {
+    if (!value) return null;
+    try {
+      let d = null;
+      if (typeof value?.toDate === 'function') {
+        d = value.toDate();
+      } else if (value instanceof Date) {
+        d = value;
+      } else if (typeof value === 'object' && typeof value.seconds === 'number') {
+        d = new Date(value.seconds * 1000);
+      } else if (typeof value === 'string' || typeof value === 'number') {
+        d = new Date(value);
+      }
+      return d && !isNaN(d.getTime()) ? d : null;
+    } catch (e) {
+      return null;
+    }
+  };
+
   const getTimeRemaining = (expiryStr) => {
-    const diff = new Date(expiryStr) - new Date();
+    const expDate = parseSafeDate(expiryStr);
+    if (!expDate) return '--';
+    const diff = expDate.getTime() - Date.now();
     if (diff <= 0) return 'Expired';
     const hours = Math.floor(diff / (1000 * 60 * 60));
     const mins  = Math.floor((diff % (1000 * 60 * 60)) / (1000 * 60));
@@ -361,7 +382,8 @@ export default function ImpactPage() {
             <div className="flex flex-col gap-2.5 flex-1 overflow-y-auto max-h-[200px]">
               {stats.liveFeed.map((item, idx) => {
                 const timeLeft = getTimeRemaining(item.expiryTime);
-                const isUrgent = new Date(item.expiryTime) - new Date() < 3 * 3600 * 1000;
+                const expDate = parseSafeDate(item.expiryTime);
+                const isUrgent = expDate ? (expDate.getTime() - Date.now() > 0 && expDate.getTime() - Date.now() < 3 * 3600 * 1000) : false;
                 return (
                   <div key={item._id || idx} className="p-3 bg-slate-50 rounded-2xl border border-slate-100 flex flex-col gap-1">
                     <div className="flex items-center justify-between gap-2">

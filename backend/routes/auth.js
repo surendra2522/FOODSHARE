@@ -93,13 +93,13 @@ router.post('/login', authLimiter, async (req, res) => {
   if (selectedRole === 'ngo') selectedRole = 'charity'; // normalise alias
 
   try {
-    const user = await User.findOne({ email }).select('+password');
+    const user = await User.findOne({ email });
 
     if (!user) {
       return res.status(400).json({ message: 'Invalid credentials. No account found with this email.' });
     }
 
-    const isMatch = await user.matchPassword(password);
+    const isMatch = await User.matchPassword(password, user.password);
     if (!isMatch) {
       return res.status(400).json({ message: 'Invalid credentials. Please check your password.' });
     }
@@ -164,15 +164,16 @@ router.put('/profile', protect, async (req, res) => {
       if (emailExists) {
         return res.status(400).json({ message: 'Email is already taken by another account' });
       }
-      user.email = email;
     }
 
-    if (name !== undefined) user.name = name;
-    if (phone !== undefined) user.phone = phone;
-    if (address !== undefined) user.address = address;
-    if (profilePicture !== undefined) user.profilePicture = profilePicture;
+    const updateData = {};
+    if (email) updateData.email = email;
+    if (name !== undefined) updateData.name = name;
+    if (phone !== undefined) updateData.phone = phone;
+    if (address !== undefined) updateData.address = address;
+    if (profilePicture !== undefined) updateData.profilePicture = profilePicture;
 
-    await user.save();
+    const updatedUser = await User.findByIdAndUpdate(req.user.id, updateData);
 
     res.json({
       success: true,

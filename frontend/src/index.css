@@ -7,7 +7,7 @@
 /* Additional global glassmorphism and custom styles */
 body {
   font-family: 'Outfit', 'Inter', sans-serif;
-  @apply bg-slate-950 text-slate-100 antialiased selection:bg-brand-500 selection:text-white;
+  @apply bg-[#F8FAFC] text-slate-800 antialiased selection:bg-brand-500 selection:text-white;
   overflow-x: hidden;
 }
 
@@ -37,7 +37,7 @@ body {
   width: 8px;
 }
 ::-webkit-scrollbar-track {
-  @apply bg-slate-950;
+  @apply bg-[#F8FAFC];
 }
 ::-webkit-scrollbar-thumb {
   @apply bg-slate-800 rounded-full hover:bg-brand-600/50 transition-colors;

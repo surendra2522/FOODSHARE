@@ -6,14 +6,14 @@ import {
   ArrowRight, Gift, PieChart, Users, Leaf, Building2, Trophy, BarChart2
 } from 'lucide-react';
 import childrenSmiling from '../assets/children_smiling.png';
-import axios from 'axios';
+import api from '../utils/api';
 
 export default function Home() {
   const { user } = useAuth();
   const [liveStats, setLiveStats] = useState({ totalMealsSaved: 0, activePartners: 0, co2Offset: 0 });
 
   useEffect(() => {
-    axios.get('http://localhost:5000/api/donations/public-stats')
+    api.get('/donations/public-stats')
       .then(r => setLiveStats(r.data))
       .catch(() => {});
   }, []);

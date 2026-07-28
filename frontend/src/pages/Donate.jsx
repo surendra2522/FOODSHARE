@@ -141,22 +141,51 @@ export default function Donate() {
     const fullDescription = `${description ? description + '. ' : ''}Expected guests: ${expectedGuests || 'N/A'}. Food prepared: ${foodPrepared || 'N/A'}. Freshness window: ${hours} hours.`;
 
     try {
+      let imageUrl = '';
+      if (photo) {
+        try {
+          const uploadRes = await api.uploadImage(photo);
+          imageUrl = uploadRes.data?.url || '';
+        } catch (uploadErr) {
+          console.warn('Image upload error:', uploadErr);
+        }
+      }
+
       await api.post('/donations', {
-        title,
+        title: title.trim(),
         description: fullDescription,
         foodType,
-        quantity,
-        predictedSurplus: surplus !== null ? surplus.toString() : undefined,
+        quantity: String(quantity),
+        predictedSurplus: surplus !== null ? surplus.toString() : '0',
         expiryTime,
-        pickupAddress,
+        pickupAddress: pickupAddress.trim(),
+        imageUrl: imageUrl || '',
         latitude: selectedCoords.lat,
-        longitude: selectedCoords.lng
+        longitude: selectedCoords.lng,
+        status: 'Pending',
+        donorId: user?.uid || user?._id || user?.id || '',
+        donorName: user?.name || user?.email || 'Anonymous Donor',
+        donorEmail: user?.email || '',
+        createdAt: new Date().toISOString(),
+        updatedAt: new Date().toISOString()
       });
+
       addToast('Donation broadcast dispatched successfully! NGOs notified.', 'success');
       setSuccessMsg('Surplus broadcast dispatched successfully! Notifying nearby NGO networks.');
+
+      // Clear input fields for clean state
+      setTitle('');
+      setExpectedGuests('');
+      setFoodPrepared('');
+      setQuantity('');
+      setDescription('');
+      setPhoto(null);
+      setPhotoPreview(null);
+
       setTimeout(() => navigate('/donation-success'), 1000);
     } catch (err) {
-      const msg = err.response?.data?.message || 'Failed to submit donation. Database could be offline.';
+      console.error('Donation creation error:', err);
+      const msg = err.response?.data?.message || err.message || 'Failed to submit donation. Database could be offline.';
       setError(msg);
       addToast(msg, 'error');
     } finally {

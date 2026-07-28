@@ -114,6 +114,11 @@ export default function AdminLogin() {
                 {showPassword ? <EyeOff size={17} /> : <Eye size={17} />}
               </button>
             </div>
+            <div className="flex justify-end pr-0.5 mt-0.5">
+              <Link to="/forgot-password" className="text-xs font-semibold text-slate-600 hover:text-slate-900 transition-colors">
+                Forgot Password?
+              </Link>
+            </div>
           </div>
 
           <button

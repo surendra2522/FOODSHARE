@@ -3,6 +3,8 @@ import { Link, useNavigate } from 'react-router-dom';
 import { useAuth } from '../context/AuthContext';
 import { useToast } from '../context/ToastContext';
 import api from '../utils/api';
+import { db } from '../lib/firebase';
+import { collection, onSnapshot } from 'firebase/firestore';
 import { 
   Heart, Award, Box, Clock, Plus, BarChart2, ShieldCheck, 
   Leaf, Users, ChevronRight, AlertCircle, Trash2, MapPin, Bell,
@@ -13,7 +15,7 @@ import NgoDashboard from './NgoDashboard';
 
 // ─── Main Dashboard ───────────────────────────────────────────────────────────
 export default function Dashboard() {
-  const { user } = useAuth();
+  const { user, getUserDisplayName } = useAuth();
   const { addToast } = useToast();
 
   // ── ALL hooks must be declared before any conditional returns ──────────────
@@ -33,19 +35,16 @@ export default function Dashboard() {
     setLoading(true);
     setError('');
     try {
-      const [donationsRes, statsRes, annRes, weeklyRes] = await Promise.all([
-        api.get('/donations'),
+      const [statsRes, annRes, weeklyRes] = await Promise.all([
         api.get('/donations/stats'),
         api.get('/admin/announcements/public').catch(() => ({ data: [] })),
         api.get('/donations/stats/weekly').catch(() => ({ data: null })),
       ]);
-      setItems(donationsRes.data);
       setStats(statsRes.data);
       setAnnouncements(annRes.data);
       setWeeklyStats(weeklyRes.data);
     } catch (err) {
-      setError('Unable to load dashboard data. Database/Backend connection failed.');
-      setItems([]);
+      setError('Unable to load dashboard data.');
       setStats({ totalWeight: 0, mealsShared: 0, co2Prevented: 0, activeMatches: 0, ngosHelped: 0 });
       setAnnouncements([]);
     } finally {
@@ -55,6 +54,21 @@ export default function Dashboard() {
 
   useEffect(() => {
     fetchData();
+
+    // Real-time listener for donations collection
+    const unsub = onSnapshot(collection(db, 'donations'), (snapshot) => {
+      const docsList = snapshot.docs.map(doc => ({
+        id: doc.id,
+        _id: doc.id,
+        ...doc.data()
+      }));
+      setItems(docsList);
+      setLoading(false);
+    }, (err) => {
+      console.error('Real-time listener error:', err);
+    });
+
+    return () => unsub();
   }, [fetchData]);
 
   // ── Handlers ───────────────────────────────────────────────────────────────
@@ -75,7 +89,6 @@ export default function Dashboard() {
     if (!window.confirm('Delete this listing permanently?')) return;
     setActionLoadingId(id);
     try {
-      // Use the donor-scoped delete route (not admin route)
       await api.delete(`/donations/${id}`);
       setItems(prev => prev.filter(item => item._id !== id));
       showToast('Donation listing removed successfully.');
@@ -89,24 +102,30 @@ export default function Dashboard() {
     }
   };
 
-  // ── After all hooks — role-based guard for charity users ───────────────────
-  if (user?.role === 'charity') {
+  // ── After all hooks — role-based guard for charity/ngo users ───────────────────
+  if (user?.role === 'charity' || user?.role === 'ngo') {
     return <NgoDashboard />;
   }
 
   // Computed values
   const isDonor = user?.role === 'donor';
-  const totalMeals = stats?.totalMeals || 0;
-  const co2Offset = stats?.co2PreventedKg || 0.0;
-  const activeMatches = stats?.activeMissions || 0;
-  const ngosHelped = stats?.ngosHelped || 0;
 
   const displayedItems = isDonor
     ? items.filter(i => {
-        const donorId = i.donor?._id || i.donor;
-        return String(donorId) === String(user?._id || user?.id);
+        const donorId = i.donorId || i.donor?._id || i.donor?.id || i.donor;
+        return donorId && String(donorId) === String(user?.uid || user?._id || user?.id);
       })
-    : items.filter(i => i.status === 'available');
+    : items.filter(i => i.status === 'Pending' || i.status === 'pending' || i.status === 'available');
+
+  const calculatedMeals = displayedItems.reduce((acc, d) => {
+    const match = String(d.quantity || '').match(/(\d+(\.\d+)?)/);
+    return acc + (match ? parseFloat(match[0]) : 0);
+  }, 0);
+
+  const totalMeals = stats?.totalMeals !== undefined && stats?.totalMeals !== null ? stats.totalMeals : calculatedMeals;
+  const co2Offset = stats?.co2PreventedKg !== undefined && stats?.co2PreventedKg !== null ? stats.co2PreventedKg : parseFloat((totalMeals * 0.4 * 2.8).toFixed(1));
+  const activeMatches = stats?.activeMissions !== undefined && stats?.activeMissions !== null ? stats.activeMissions : displayedItems.filter(i => ['Pending', 'pending', 'available', 'claimed', 'Accepted'].includes(i.status)).length;
+  const ngosHelped = stats?.ngosHelped !== undefined && stats?.ngosHelped !== null ? stats.ngosHelped : new Set(displayedItems.filter(i => i.claimedBy || i.assignedNgoId).map(i => typeof i.claimedBy === 'object' ? (i.claimedBy?.name || i.claimedBy?.organization || i.claimedBy?._id) : (i.claimedBy || i.assignedNgoId))).size;
 
   return (
     <div className="flex-1 bg-[#F8FAFC] py-10 px-4 sm:px-6 md:px-8 max-w-7xl mx-auto w-full flex flex-col gap-8 text-slate-800">
@@ -118,7 +137,7 @@ export default function Dashboard() {
             {isDonor ? 'Donor Impact Hub' : 'NGO Partner Portal'}
           </span>
           <h1 className="text-4xl font-extrabold text-slate-900 tracking-tight">
-            Welcome, <span className="text-[#059669]">{user?.name || 'Partner'}</span>
+            Welcome, <span className="text-[#059669]">{getUserDisplayName ? getUserDisplayName(user, 'Partner') : (user?.displayName || user?.name || user?.fullName || 'Partner')}</span>
           </h1>
           <p className="text-slate-500 text-sm">
             You have helped save {totalMeals} meals from going to waste.

@@ -1,46 +1,21 @@
 import express from 'express';
 import dotenv from 'dotenv';
 import cors from 'cors';
-import connectDB from './config/db.js';
-// Trigger nodemon reload 4
-import User from './models/User.js';
+import db from './config/db.js';
 
 // Route files
 import authRoutes from './routes/auth.js';
 import donationRoutes from './routes/donations.js';
 import adminRoutes from './routes/admin.js';
 
-// Load env vars
+// Load environment variables
 dotenv.config();
-
-// Connect to database
-connectDB();
-
-// Seed default admin user if none exists
-const seedAdmin = async () => {
-  try {
-    const adminExists = await User.findOne({ email: 'admin@foodshare.com' });
-    if (!adminExists) {
-      await User.create({
-        name: 'System Admin',
-        email: 'admin@foodshare.com',
-        password: 'admin123',
-        role: 'admin',
-        address: 'HQ Terminal 1',
-      });
-      console.log('Seeded default admin account: admin@foodshare.com / admin123');
-    }
-  } catch (err) {
-    console.warn('DB seed check skipped: MongoDB connection is likely in fallback mock mode.', err.message);
-  }
-};
-seedAdmin();
 
 const app = express();
 
 // Enable CORS for frontend requests
 app.use(cors({
-  origin: '*', // Allow all origins for testing/development flexibility
+  origin: '*',
   credentials: true
 }));
 
@@ -57,32 +32,39 @@ app.get('/', (req, res) => {
   res.json({
     message: 'Welcome to the FoodShare AI Core Logistics Telemetry API',
     status: 'online',
+    database: 'Firebase Cloud Firestore',
     version: '1.0.0'
   });
 });
 
-// Custom 404 handler
-app.use((req, res, next) => {
-  res.status(404).json({ message: `Resource not found: ${req.originalUrl}` });
-});
-
-// Custom Global Error Handler
+// Global Error Handler
 app.use((err, req, res, next) => {
-  console.error(err.stack);
-  res.status(err.status || 500).json({
-    message: err.message || 'An internal telemetry server error occurred',
-    error: process.env.NODE_ENV === 'development' ? err.stack : {}
+  console.error('[UNHANDLED ERROR]', err.stack);
+  res.status(500).json({
+    message: err.message || 'Internal Server Error',
+    success: false
   });
 });
 
-const PORT = process.env.PORT || 5000;
+// Function to start server on given port or try next if port is occupied
+const startServer = (portToTry) => {
+  const server = app.listen(portToTry, () => {
+    console.log('\n==================================================');
+    console.log(`[FOODSHARE API] Server running in ${process.env.NODE_ENV || 'development'} mode on port ${portToTry}`);
+    console.log('[DATABASE ENGINE] Firebase Cloud Firestore Engine Active.');
+    console.log(`[HEALTH CHECK] Telemetry active at http://localhost:${portToTry}`);
+    console.log('==================================================\n');
+  });
 
-const server = app.listen(PORT, () => {
-  console.log(`Server running in ${process.env.NODE_ENV} mode on port ${PORT}`);
-});
+  server.on('error', (err) => {
+    if (err.code === 'EADDRINUSE') {
+      console.warn(`[PORT CONFLICT] Port ${portToTry} is already in use. Retrying on port ${portToTry + 1}...`);
+      startServer(portToTry + 1);
+    } else {
+      console.error('[SERVER ERROR]', err);
+    }
+  });
+};
 
-// Handle unhandled promise rejections
-process.on('unhandledRejection', (err, promise) => {
-  console.log(`Unhandled Rejection Error: ${err.message}`);
-  // Keep server running for dev mode
-});
+const INITIAL_PORT = parseInt(process.env.PORT, 10) || 5000;
+startServer(INITIAL_PORT);

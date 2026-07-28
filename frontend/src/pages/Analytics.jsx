@@ -1,5 +1,5 @@
 import React, { useState, useEffect } from 'react';
-import axios from 'axios';
+import api from '../utils/api';
 import { 
   BarChart2, Calendar, FileDown, Utensils, Users, Building, Leaf, 
   Sparkles, Globe, MapPin, AlertCircle, TrendingUp 
@@ -14,10 +14,8 @@ export default function Analytics() {
   const handleBackendExport = async (type) => {
     setExportLoading(type);
     try {
-      const token = localStorage.getItem('foodshare_token');
-      const response = await axios.get(`http://localhost:5000/api/admin/export/${type}`, { 
-        responseType: 'blob',
-        headers: { Authorization: `Bearer ${token}` }
+      const response = await api.get(`/admin/export/${type}`, { 
+        responseType: 'blob'
       });
       const url = window.URL.createObjectURL(new Blob([response.data]));
       const link = document.createElement('a');
@@ -41,11 +39,11 @@ export default function Analytics() {
     setLoading(true);
     setError('');
     try {
-      // Connect to our backend public stats endpoint
-      const res = await axios.get('http://localhost:5000/api/donations/public-stats');
+      // Connect to our unified stats endpoint via api helper
+      const res = await api.get('/donations/public-stats');
       setStats(res.data);
     } catch (err) {
-      setError('Unable to fetch impact analytics from MongoDB. Database connection could be offline.');
+      setError('Unable to fetch impact analytics. Database connection could be offline.');
       setStats(null);
     } finally {
       setLoading(false);

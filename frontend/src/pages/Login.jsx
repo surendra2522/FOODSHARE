@@ -210,6 +210,11 @@ export default function Login() {
                   {showPassword ? <EyeOff size={18} /> : <Eye size={18} />}
                 </button>
               </div>
+              <div className="flex justify-end pr-1 mt-0.5">
+                <Link to="/forgot-password" className="text-xs font-semibold text-[#16A34A] hover:text-[#15803d] transition-colors">
+                  Forgot Password?
+                </Link>
+              </div>
             </div>
 
             {/* Submit Button */}
