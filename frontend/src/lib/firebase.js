@@ -4,13 +4,13 @@ import { getFirestore } from 'firebase/firestore';
 import { getStorage } from 'firebase/storage';
 
 const firebaseConfig = {
-  apiKey: "AIzaSyDV3F8m8AvwrOL0ZKaTHA8pKRtWuR7y06E",
-  authDomain: "food-share-ai-main.firebaseapp.com",
-  projectId: "food-share-ai-main",
-  storageBucket: "food-share-ai-main.firebasestorage.app",
-  messagingSenderId: "151164167013",
-  appId: "1:151164167013:web:480f41484e7305eb5bf78c",
-  measurementId: "G-11Q1457ZM8"
+  apiKey: import.meta.env.VITE_FIREBASE_API_KEY || "AIzaSyDV3F8m8AvwrOL0ZKaTHA8pKRtWuR7y06E",
+  authDomain: import.meta.env.VITE_FIREBASE_AUTH_DOMAIN || "food-share-ai-main.firebaseapp.com",
+  projectId: import.meta.env.VITE_FIREBASE_PROJECT_ID || "food-share-ai-main",
+  storageBucket: import.meta.env.VITE_FIREBASE_STORAGE_BUCKET || "food-share-ai-main.firebasestorage.app",
+  messagingSenderId: import.meta.env.VITE_FIREBASE_MESSAGING_SENDER_ID || "151164167013",
+  appId: import.meta.env.VITE_FIREBASE_APP_ID || "1:151164167013:web:480f41484e7305eb5bf78c",
+  measurementId: import.meta.env.VITE_FIREBASE_MEASUREMENT_ID || "G-11Q1457ZM8"
 };
 
 const app = initializeApp(firebaseConfig);

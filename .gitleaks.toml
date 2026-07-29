@@ -1,0 +1,14 @@
+# Gitleaks Configuration for FoodShare AI Web Project
+title = "FoodShare AI Gitleaks Security Scan Policy"
+
+[allowlist]
+description = "Allowlist for public Firebase Web API key and test report outputs"
+regexes = [
+    '''AIzaSyDV3F8m8AvwrOL0ZKaTHA8pKRtWuR7y06E''',
+    '''super_secret_key_1234567890''',
+]
+paths = [
+    '''frontend/android/app/src/main/assets/public/assets/.*''',
+    '''Vulnerability Test Results/.*''',
+    '''selenium-tests/.*''',
+]
