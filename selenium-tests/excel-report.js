@@ -106,6 +106,12 @@ async function writeExcelReport(results, outputFile = config.reportFile) {
 
   await workbook.xlsx.writeFile(outputFile);
   console.log(`📊 Excel report generated: ${outputFile}`);
+
+  const secondaryFile = path.join(path.dirname(outputFile), 'Selenium_E2E_Login_QA_Test_Report.xlsx');
+  if (path.resolve(outputFile) !== path.resolve(secondaryFile)) {
+    await workbook.xlsx.writeFile(secondaryFile);
+    console.log(`📊 Secondary Excel report generated: ${secondaryFile}`);
+  }
 }
 
 module.exports = { writeExcelReport };
