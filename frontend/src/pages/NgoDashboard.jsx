@@ -12,7 +12,7 @@ import {
   ShieldCheck, Flame, BellRing, Sparkles, Map, Search, 
   RefreshCw, CheckSquare, Truck, Navigation, ChevronRight,
   Info, Calendar, Check, AlertTriangle, User, X, Compass,
-  Copy, Phone, Mail, FileText
+  Copy, Phone, Mail, FileText, Maximize2, Minimize2
 } from 'lucide-react';
 import L from 'leaflet';
 import 'leaflet/dist/leaflet.css';
@@ -91,6 +91,17 @@ export default function NgoDashboard() {
   const [selectedActiveMission, setSelectedActiveMission] = useState(null);
   const [showNotification, setShowNotification] = useState(false);
   const [error, setError] = useState('');
+
+  // Feed search & refresh state
+  const [searchTerm, setSearchTerm] = useState('');
+  const [isRefreshing, setIsRefreshing] = useState(false);
+  const [isMapFullscreen, setIsMapFullscreen] = useState(false);
+
+  const handleRefreshFeed = () => {
+    setIsRefreshing(true);
+    addToast('Refreshing Live City Feed...', 'info');
+    setTimeout(() => setIsRefreshing(false), 700);
+  };
 
   // ── New Logistics State ──────────────────────────────────────────────────────
   const [localStatuses, setLocalStatuses] = useState(() => {
@@ -264,6 +275,17 @@ export default function NgoDashboard() {
   const availableMissions = donations.filter(d =>
     ['available', 'Pending', 'pending', 'Posted', 'AI Verified'].includes(d.status)
   );
+
+  const filteredMissions = availableMissions.filter(d => {
+    if (!searchTerm.trim()) return true;
+    const term = searchTerm.toLowerCase();
+    return (
+      (d.title && d.title.toLowerCase().includes(term)) ||
+      (d.description && d.description.toLowerCase().includes(term)) ||
+      (d.pickupAddress && d.pickupAddress.toLowerCase().includes(term)) ||
+      (d.foodType && d.foodType.toLowerCase().includes(term))
+    );
+  });
 
   // Claimed active missions — safely compare ObjectId string or populated object
   const currentUserId = user?.uid || user?.id || user?._id;

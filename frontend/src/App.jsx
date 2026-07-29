@@ -28,6 +28,7 @@ import Leaderboard from './pages/Leaderboard';
 import Certificate from './pages/Certificate';
 import AiExplanation from './pages/AiExplanation';
 import About from './pages/About';
+import NgoAiInsights from './pages/NgoAiInsights';
 import ChatBot from './components/ChatBot';
 
 // Route guards
@@ -93,7 +94,7 @@ function AppContent() {
 
   const isLightTheme = [
     '/', '/login', '/register', '/analytics', '/dashboard', '/ai-explanation', '/about',
-    '/donate', '/donor-portal', '/impact', '/my-donations', '/find-food', '/ngo-dashboard', '/ngo-impact',
+    '/donate', '/donor-portal', '/impact', '/my-donations', '/find-food', '/ngo-dashboard', '/ngo-impact', '/ngo/ai-insights',
     '/admin/login', '/admin/dashboard', '/profile', '/donation-success', '/leaderboard', '/certificate',
     '/load-testing', '/admin/load-testing'
   ].includes(location.pathname) || location.pathname.startsWith('/donation/');
@@ -155,6 +156,16 @@ function AppContent() {
               </PrivateRoute>
             }
           />
+          <Route
+            path="/ngo/ai-insights"
+            element={
+              <PrivateRoute>
+                <CharityRoute>
+                  <NgoAiInsights />
+                </CharityRoute>
+              </PrivateRoute>
+            }
+          />
           {/* <Route
             path="/donation/:id"
             element={
@@ -173,6 +184,7 @@ function AppContent() {
               </PrivateRoute>
             }
           />
+          <Route path="/my-donations" element={<Navigate to="/donor-portal" replace />} />
           <Route
             path="/impact"
             element={

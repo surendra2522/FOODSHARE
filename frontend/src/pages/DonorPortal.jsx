@@ -354,26 +354,52 @@ export default function DonorPortal() {
                 return (
                   <div 
                     key={d._id} 
-                    className="flex items-center justify-between gap-3 p-4 bg-slate-50/50 rounded-2xl border border-slate-100/70 hover:border-slate-200/90 hover:bg-white hover:shadow-sm transition-all duration-200"
+                    className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 p-4 bg-slate-50/50 rounded-2xl border border-slate-100/70 hover:border-slate-200/90 hover:bg-white hover:shadow-sm transition-all duration-200"
                   >
                     {/* Food Thumbnail Badge */}
-                    <div className={`w-11 h-11 rounded-xl ${typeStyles.bg} flex items-center justify-center flex-shrink-0 font-bold shadow-sm`}>
-                      <TypeIcon size={18} />
-                    </div>
+                    <div className="flex items-center gap-3 min-w-0 flex-1">
+                      <div className={`w-11 h-11 rounded-xl ${typeStyles.bg} flex items-center justify-center flex-shrink-0 font-bold shadow-sm`}>
+                        <TypeIcon size={18} />
+                      </div>
 
-                    {/* Details */}
-                    <div className="flex flex-col gap-0.5 flex-1 min-w-0">
-                      <span className="font-extrabold text-slate-800 text-sm truncate">{d.title}</span>
-                      <div className="flex flex-wrap items-center gap-x-2 gap-y-0.5 text-xs text-slate-405">
-                        <span className="font-semibold text-slate-600">{d.quantity} meals</span>
-                        <span className="text-slate-300">•</span>
-                        <span className="text-[10px] px-1.5 py-0.5 bg-slate-100 rounded-md font-bold uppercase tracking-wider text-slate-500">
-                          {typeStyles.label}
-                        </span>
-                        <span className="text-slate-300">•</span>
-                        <span className={`font-bold ${isExpired ? 'text-red-500' : 'text-[#059669]'}`}>
-                          {countdown}
-                        </span>
+                      {/* Details */}
+                      <div className="flex flex-col gap-0.5 min-w-0 flex-1">
+                        <div className="flex items-center gap-2">
+                          <span className="font-extrabold text-slate-800 text-sm truncate">{d.title}</span>
+                          {/* AI Status Badge */}
+                          {(() => {
+                            const exp = parseSafeDate(d.expiryTime);
+                            const diffHours = exp ? (exp.getTime() - Date.now()) / (1000 * 60 * 60) : null;
+                            const normStatus = (d.status || '').toLowerCase();
+                            
+                            let aiTag = { label: '✓ Ready for Pickup', color: 'bg-emerald-50 text-[#059669] border-emerald-200' };
+                            if (normStatus === 'completed') {
+                              aiTag = { label: '✓ Distributed & Saved', color: 'bg-[#059669] text-white border-emerald-600' };
+                            } else if (normStatus === 'claimed' || normStatus === 'accepted') {
+                              aiTag = { label: '✓ Matched with NGO', color: 'bg-blue-50 text-blue-700 border-blue-200' };
+                            } else if (diffHours !== null && diffHours > 0 && diffHours <= 3) {
+                              aiTag = { label: '⚠ Freshness decreasing', color: 'bg-amber-50 text-amber-700 border-amber-200' };
+                            }
+
+                            return (
+                              <span className={`text-[9px] font-extrabold px-2 py-0.5 rounded-md border flex-shrink-0 ${aiTag.color}`}>
+                                {aiTag.label}
+                              </span>
+                            );
+                          })()}
+                        </div>
+
+                        <div className="flex flex-wrap items-center gap-x-2 gap-y-0.5 text-xs text-slate-405">
+                          <span className="font-semibold text-slate-600">{d.quantity} meals</span>
+                          <span className="text-slate-300">•</span>
+                          <span className="text-[10px] px-1.5 py-0.5 bg-slate-100 rounded-md font-bold uppercase tracking-wider text-slate-500">
+                            {typeStyles.label}
+                          </span>
+                          <span className="text-slate-300">•</span>
+                          <span className={`font-bold ${isExpired ? 'text-red-500' : 'text-[#059669]'}`}>
+                            {countdown}
+                          </span>
+                        </div>
                       </div>
                     </div>
 

@@ -596,6 +596,168 @@ const api = {
     return { data: { id: docId, _id: docId, ...updated.data() } };
   },
 
+  // HTTP PATCH router
+  patch: async (path, payload = {}) => {
+    const segments = path.split('/').filter(Boolean);
+
+    // Notifications read-all endpoint
+    if (path === '/notifications/read-all' || path === '/api/notifications/read-all') {
+      const currentUser = auth.currentUser;
+      const currentUserId = String(payload?.userId || currentUser?.uid || localStorage.getItem('foodshare_uid') || '');
+
+      const token = currentUser ? await currentUser.getIdToken().catch(() => '') : '';
+      const authToken = token || localStorage.getItem('foodshare_token') || '';
+      const headers = {
+        'Content-Type': 'application/json',
+        ...(authToken ? { 'Authorization': `Bearer ${authToken}` } : {})
+      };
+
+      let apiCallOk = false;
+      // Send PATCH request to backend Express API (visible in DevTools Network tab)
+      try {
+        let res;
+        try {
+          res = await fetch('/api/notifications/read-all', {
+            method: 'PATCH',
+            headers,
+            body: JSON.stringify(payload)
+          });
+        } catch (relativeErr) {
+          res = await fetch('http://localhost:5000/api/notifications/read-all', {
+            method: 'PATCH',
+            headers,
+            body: JSON.stringify(payload)
+          });
+        }
+        if (res && res.ok) {
+          apiCallOk = true;
+        }
+      } catch (backendErr) {
+        console.warn('Express API fetch warning:', backendErr);
+      }
+
+      // Perform Firestore database update
+      if (currentUserId) {
+        try {
+          const userDoc = await getDoc(doc(db, 'users', currentUserId));
+          const userData = userDoc.exists() ? userDoc.data() : {};
+          const userRole = payload?.userRole || userData.role || 'donor';
+
+          const colRef = collection(db, 'notifications');
+          const snapshot = await getDocs(colRef);
+
+          const updatePromises = snapshot.docs.map(async (docSnap) => {
+            const data = docSnap.data();
+            const nUserId = String(data.userId || '');
+            const isForUser = !data.userId ||
+                              nUserId === currentUserId ||
+                              nUserId === 'all' ||
+                              (nUserId === 'ngo' && (userRole === 'charity' || userRole === 'ngo')) ||
+                              (nUserId === 'donor' && userRole === 'donor') ||
+                              (nUserId === 'admin' && userRole === 'admin');
+
+            const readBy = Array.isArray(data.readBy) ? data.readBy.map(String) : [];
+            const alreadyRead = (nUserId === currentUserId)
+              ? !!(data.isRead || data.read || readBy.includes(currentUserId))
+              : readBy.includes(currentUserId);
+
+            if (isForUser && !alreadyRead) {
+              const docRef = doc(db, 'notifications', docSnap.id);
+              const nowIso = new Date().toISOString();
+              const updatedReadBy = Array.from(new Set([...readBy, currentUserId]));
+              if (nUserId === currentUserId) {
+                await updateDoc(docRef, {
+                  isRead: true,
+                  read: true,
+                  readAt: nowIso,
+                  updatedAt: nowIso,
+                  readBy: updatedReadBy
+                });
+              } else {
+                await updateDoc(docRef, {
+                  readBy: updatedReadBy,
+                  updatedAt: nowIso
+                });
+              }
+            }
+          });
+
+          await Promise.all(updatePromises);
+          apiCallOk = true;
+        } catch (fsErr) {
+          console.error('Error updating notifications in Firestore:', fsErr);
+        }
+      }
+
+      if (!apiCallOk && !currentUser && !currentUserId) {
+        throw new Error('Not authenticated and network request failed');
+      }
+
+      return { data: { success: true, message: 'All notifications marked as read' } };
+    }
+
+    // Notifications single read endpoint
+    if (segments[0] === 'notifications' && segments[2] === 'read') {
+      const docId = segments[1];
+      const currentUser = auth.currentUser;
+      const currentUserId = currentUser?.uid || localStorage.getItem('foodshare_uid') || '';
+
+      try {
+        const token = currentUser ? await currentUser.getIdToken().catch(() => '') : '';
+        const authToken = token || localStorage.getItem('foodshare_token') || '';
+        const headers = {
+          'Content-Type': 'application/json',
+          ...(authToken ? { 'Authorization': `Bearer ${authToken}` } : {})
+        };
+        try {
+          await fetch(`/api/notifications/${docId}/read`, { method: 'PATCH', headers });
+        } catch (relErr) {
+          await fetch(`http://localhost:5000/api/notifications/${docId}/read`, { method: 'PATCH', headers });
+        }
+      } catch (e) {
+        console.warn('Express API single read warning:', e);
+      }
+
+      if (currentUserId) {
+        try {
+          const docRef = doc(db, 'notifications', docId);
+          const docSnap = await getDoc(docRef);
+          if (docSnap.exists()) {
+            const data = docSnap.data();
+            const readBy = Array.isArray(data.readBy) ? data.readBy : [];
+            const nowIso = new Date().toISOString();
+            if (data.userId === currentUserId) {
+              await updateDoc(docRef, {
+                isRead: true,
+                read: true,
+                readAt: nowIso,
+                updatedAt: nowIso,
+                readBy: Array.from(new Set([...readBy, currentUserId]))
+              });
+            } else {
+              await updateDoc(docRef, {
+                readBy: Array.from(new Set([...readBy, currentUserId])),
+                updatedAt: nowIso
+              });
+            }
+          }
+        } catch (e) {
+          console.error('Error updating single notification in Firestore:', e);
+        }
+      }
+
+      return { data: { success: true, message: 'Notification marked as read' } };
+    }
+
+    // Generic patch fallback
+    const docId = segments.pop();
+    const colName = segments.join('_') || segments[0];
+    const docRef = doc(db, colName, docId);
+    await updateDoc(docRef, { ...payload, updatedAt: new Date().toISOString() });
+    const updated = await getDoc(docRef);
+    return { data: { id: docId, _id: docId, ...updated.data() } };
+  },
+
   // HTTP DELETE router
   delete: async (path) => {
     const segments = path.split('/').filter(Boolean);
@@ -621,18 +783,38 @@ const api = {
     return { data: {} };
   },
 
-  // File upload helper
+  // File upload helper with fast timeout fallback
   uploadImage: async (file, folder = 'images') => {
     if (!file) return { data: { url: '' } };
-    try {
-      const storageRef = ref(storage, `${folder}/${Date.now()}_${file.name}`);
-      const snapshot = await uploadBytes(storageRef, file);
-      const downloadURL = await getDownloadURL(snapshot.ref);
-      return { data: { url: downloadURL } };
-    } catch (err) {
-      console.warn('Image upload failed, proceeding without upload:', err);
-      return { data: { url: '' } };
-    }
+
+    const readFileAsDataUrl = (file) => new Promise((resolve) => {
+      const reader = new FileReader();
+      reader.onloadend = () => resolve(reader.result);
+      reader.onerror = () => resolve('');
+      reader.readAsDataURL(file);
+    });
+
+    const timeoutPromise = new Promise((resolve) => {
+      setTimeout(async () => {
+        const fallbackUrl = await readFileAsDataUrl(file);
+        resolve({ data: { url: fallbackUrl } });
+      }, 3000);
+    });
+
+    const uploadPromise = (async () => {
+      try {
+        const storageRef = ref(storage, `${folder}/${Date.now()}_${file.name}`);
+        const snapshot = await uploadBytes(storageRef, file);
+        const downloadURL = await getDownloadURL(snapshot.ref);
+        return { data: { url: downloadURL } };
+      } catch (err) {
+        console.warn('Image upload failed, using local data URL:', err);
+        const fallbackUrl = await readFileAsDataUrl(file);
+        return { data: { url: fallbackUrl } };
+      }
+    })();
+
+    return Promise.race([uploadPromise, timeoutPromise]);
   },
 
   // ----------------------------------------------------

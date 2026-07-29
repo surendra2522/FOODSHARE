@@ -9,7 +9,7 @@ dotenv.config({ path: path.join(__dirname, '../backend/.env') });
 
 if (!getApps().length) {
   initializeApp({
-    projectId: process.env.FIREBASE_PROJECT_ID || 'foodshare-ai-production'
+    projectId: process.env.FIREBASE_PROJECT_ID || 'food-share-ai-main'
   });
 }
 

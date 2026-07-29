@@ -49,6 +49,10 @@ export default function PickupLocationMap({ selectedCoords, onLocationSelect }) 
 
   // Handle HTML5 Geolocation API lookup on load
   useEffect(() => {
+    if (selectedCoords?.lat && selectedCoords?.lng) {
+      setMapCenter([selectedCoords.lat, selectedCoords.lng]);
+      return;
+    }
     if (navigator.geolocation) {
       navigator.geolocation.getCurrentPosition(
         (position) => {
@@ -66,6 +70,12 @@ export default function PickupLocationMap({ selectedCoords, onLocationSelect }) 
       );
     }
   }, []);
+
+  useEffect(() => {
+    if (selectedCoords?.lat && selectedCoords?.lng) {
+      setMapCenter([selectedCoords.lat, selectedCoords.lng]);
+    }
+  }, [selectedCoords?.lat, selectedCoords?.lng]);
 
   // Fetch human-readable address from Nominatim OpenStreetMap Reverse Geocoding
   const handleLocationClick = async (lat, lng) => {

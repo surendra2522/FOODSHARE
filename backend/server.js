@@ -7,6 +7,7 @@ import db from './config/db.js';
 import authRoutes from './routes/auth.js';
 import donationRoutes from './routes/donations.js';
 import adminRoutes from './routes/admin.js';
+import notificationRoutes from './routes/notifications.js';
 
 // Load environment variables
 dotenv.config();
@@ -26,6 +27,8 @@ app.use(express.json());
 app.use('/api/auth', authRoutes);
 app.use('/api/donations', donationRoutes);
 app.use('/api/admin', adminRoutes);
+app.use('/api/notifications', notificationRoutes);
+app.use('/notifications', notificationRoutes);
 
 // Root route
 app.get('/', (req, res) => {
