@@ -1,4 +1,4 @@
-import React, { useState } from 'react';
+﻿import React, { useState } from 'react';
 import { useNavigate, Link } from 'react-router-dom';
 import { useAuth } from '../context/AuthContext';
 import { useToast } from '../context/ToastContext';
@@ -80,7 +80,7 @@ export default function Login() {
       setTimeout(() => {
         setLoading(false);
         if (selectedRole === 'admin') navigate('/admin/dashboard');
-        else if (selectedRole === 'charity') navigate('/ngo-dashboard');
+        else if ((selectedRole === 'charity' || selectedRole === 'ngo')) navigate('/ngo-dashboard');
         else navigate('/dashboard');
       }, 800);
     } else {
@@ -223,7 +223,7 @@ export default function Login() {
               disabled={loading || success}
               className={`w-full relative overflow-hidden font-bold py-4 px-6 rounded-2xl transition-all duration-300 flex items-center justify-center gap-2 mt-2 text-sm shadow-xl active:scale-[0.98] ${
                 selectedRole === 'admin' ? 'bg-slate-900 hover:bg-slate-800 text-white shadow-slate-900/20' :
-                selectedRole === 'charity' ? 'bg-[#F97316] hover:bg-[#EA580C] text-white shadow-orange-500/20' :
+                (selectedRole === 'charity' || selectedRole === 'ngo') ? 'bg-[#F97316] hover:bg-[#EA580C] text-white shadow-orange-500/20' :
                 'bg-[#16A34A] hover:bg-[#15803d] text-white shadow-green-500/20'
               } ${(!selectedRole || loading || success) ? 'opacity-80 cursor-not-allowed' : ''}`}
             >
@@ -264,3 +264,4 @@ export default function Login() {
     </div>
   );
 }
+

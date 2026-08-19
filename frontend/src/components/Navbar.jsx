@@ -10,7 +10,7 @@ import {
 } from 'lucide-react';
 
 import { db } from '../lib/firebase';
-import { collection, onSnapshot, updateDoc, doc } from 'firebase/firestore';
+import { collection, onSnapshot, updateDoc, deleteDoc, doc } from 'firebase/firestore';
 
 export default function Navbar() {
   const { user, logout, getUserDisplayName } = useAuth();
@@ -48,7 +48,10 @@ export default function Navbar() {
     }
   };
 
-  // Real-time Firestore notifications listener
+  const isHome = location.pathname === '/';
+  const isActive = (path) => location.pathname === path;
+
+  // ── Firestore Realtime Listener for Notifications ─────────────────────────
   useEffect(() => {
     if (!user) {
       setNotifications([]);
@@ -56,52 +59,51 @@ export default function Navbar() {
     }
 
     const currentUserId = String(user.uid || user._id || user.id || '');
-    const userRole = user.role;
+    const userRole = String(user.role || '').toLowerCase();
+    const colRef = collection(db, 'notifications');
 
-    const unsub = onSnapshot(collection(db, 'notifications'), (snapshot) => {
-      const list = snapshot.docs
-        .map(d => {
-          const data = d.data();
-          const readBy = Array.isArray(data.readBy) ? data.readBy.map(String) : [];
-          const isRead = !!(data.isRead || data.read || (currentUserId && readBy.includes(currentUserId)));
-          return {
-            id: d.id,
-            _id: d.id,
-            ...data,
-            isRead,
-            read: isRead,
-          };
-        })
-        .filter(n => {
-          const nUserId = String(n.userId || '');
-          if (!n.userId || nUserId === 'all') return true;
-          if (nUserId === currentUserId) return true;
-          if (nUserId === 'ngo' && (userRole === 'charity' || userRole === 'ngo')) return true;
-          if (nUserId === 'donor' && userRole === 'donor') return true;
-          if (nUserId === 'admin' && userRole === 'admin') return true;
-          return false;
-        })
+    const unsub = onSnapshot(colRef, (snapshot) => {
+      const allNotifs = snapshot.docs.map(d => {
+        const data = d.data();
+        const readBy = Array.isArray(data.readBy) ? data.readBy.map(String) : [];
+        const nUserId = String(data.userId || '');
+
+        const isForUser = nUserId === currentUserId ||
+                          nUserId === 'all' ||
+                          (nUserId === 'ngo' && (userRole === 'charity' || userRole === 'ngo')) ||
+                          (nUserId === 'donor' && userRole === 'donor') ||
+                          (nUserId === 'admin' && userRole === 'admin');
+
+        const isRead = !!(data.isRead || data.read || (currentUserId && readBy.includes(currentUserId)));
+
+        return {
+          id: d.id,
+          _id: d.id,
+          ...data,
+          isForUser,
+          isRead,
+          read: isRead,
+          readBy
+        };
+      });
+
+      const userNotifs = allNotifs
+        .filter(n => n.isForUser)
         .sort((a, b) => {
-          const dateA = parseSafeDate(a.createdAt)?.getTime() || 0;
-          const dateB = parseSafeDate(b.createdAt)?.getTime() || 0;
+          const dateA = parseSafeDate(a.createdAt) || new Date(0);
+          const dateB = parseSafeDate(b.createdAt) || new Date(0);
           return dateB - dateA;
         });
 
-      setNotifications(list);
-    }, (err) => console.error('Notifications listener error:', err));
+      setNotifications(userNotifs);
+    }, (err) => {
+      console.error('Firestore notification listener error:', err);
+    });
 
     return () => unsub();
   }, [user]);
 
   const unreadCount = notifications.filter(n => !n.isRead && !n.read).length;
-
-  const isHome = [
-    '/', '/login', '/register', '/analytics', '/dashboard',
-    '/donate', '/donor-portal', '/impact', '/my-donations',
-    '/admin/login', '/admin/dashboard'
-  ].includes(location.pathname);
-
-  const isActive = (path) => location.pathname === path;
 
   // Close dropdowns on outside click
   useEffect(() => {
@@ -119,64 +121,52 @@ export default function Navbar() {
   const [isMarkingAll, setIsMarkingAll] = useState(false);
 
   const markAllRead = async () => {
-    if (isMarkingAll || unreadCount === 0) return;
-
+    if (notifications.length === 0 || unreadCount === 0 || isMarkingAll) return;
     const currentUserId = String(user?.uid || user?._id || user?.id || '');
-    const userRole = user?.role || 'donor';
-    const previousNotifications = [...notifications];
+    const userRole = String(user?.role || '').toLowerCase();
+    if (!currentUserId) return;
 
-    // Optimistic UI update
+    setIsMarkingAll(true);
+    const previousNotifications = [...notifications];
+    const nowIso = new Date().toISOString();
+
     setNotifications(prev => prev.map(n => ({
       ...n,
       isRead: true,
       read: true,
       readBy: Array.from(new Set([...(n.readBy || []).map(String), currentUserId]))
     })));
-    setIsMarkingAll(true);
 
     try {
-      const unreadList = notifications.filter(n => !n.isRead && !n.read);
-      const nowIso = new Date().toISOString();
-
-      await Promise.all(unreadList.map(async (n) => {
+      const updatePromises = notifications.map(async (n) => {
         const notifId = n.id || n._id;
         if (!notifId) return;
-        try {
-          const docRef = doc(db, 'notifications', notifId);
-          const existingReadBy = Array.isArray(n.readBy) ? n.readBy.map(String) : [];
-          const updatedReadBy = Array.from(new Set([...existingReadBy, currentUserId]));
-          const nUserId = String(n.userId || '');
+        const docRef = doc(db, 'notifications', notifId);
+        const existingReadBy = Array.isArray(n.readBy) ? n.readBy.map(String) : [];
+        const updatedReadBy = Array.from(new Set([...existingReadBy, currentUserId]));
 
-          if (nUserId === currentUserId) {
-            await updateDoc(docRef, {
-              isRead: true,
-              read: true,
-              readAt: nowIso,
-              updatedAt: nowIso,
-              readBy: updatedReadBy
-            });
-          } else {
-            await updateDoc(docRef, {
-              readBy: updatedReadBy,
-              updatedAt: nowIso
-            });
-          }
-        } catch (err) {
-          console.warn(`Firestore update failed for notification ${notifId}:`, err);
-        }
-      }));
+        await updateDoc(docRef, {
+          isRead: true,
+          read: true,
+          readAt: nowIso,
+          updatedAt: nowIso,
+          readBy: updatedReadBy
+        });
+      });
+
+      await Promise.all(updatePromises);
 
       try {
         await api.patch('/notifications/read-all', { userId: currentUserId, userRole });
       } catch (backendErr) {
-        console.warn('Backend patch call warning:', backendErr);
+        console.warn('Backend patch read-all warning:', backendErr);
       }
 
       addToast('All notifications marked as read.', 'success');
     } catch (e) {
       console.error('Error marking all as read:', e);
       setNotifications(previousNotifications);
-      addToast('Unable to mark notifications as read.', 'error');
+      addToast('Unable to mark notifications as read. Please try again.', 'error');
     } finally {
       setIsMarkingAll(false);
     }
@@ -187,6 +177,8 @@ export default function Navbar() {
     if (!target || target.isRead || target.read) return;
 
     const currentUserId = String(user?.uid || user?._id || user?.id || '');
+    if (!currentUserId) return;
+
     const previousNotifications = [...notifications];
 
     // Optimistic UI update
@@ -203,11 +195,13 @@ export default function Navbar() {
       const existingReadBy = Array.isArray(target.readBy) ? target.readBy.map(String) : [];
       const updatedReadBy = Array.from(new Set([...existingReadBy, currentUserId]));
 
-      if (target.userId === currentUserId) {
-        await updateDoc(docRef, { isRead: true, read: true, readAt: nowIso, updatedAt: nowIso, readBy: updatedReadBy });
-      } else {
-        await updateDoc(docRef, { readBy: updatedReadBy, updatedAt: nowIso });
-      }
+      await updateDoc(docRef, {
+        isRead: true,
+        read: true,
+        readAt: nowIso,
+        updatedAt: nowIso,
+        readBy: updatedReadBy
+      });
 
       try {
         await api.patch(`/notifications/${id}/read`);
@@ -217,7 +211,36 @@ export default function Navbar() {
     } catch (e) {
       console.error('Error marking single notification as read:', e);
       setNotifications(previousNotifications);
-      addToast('Unable to mark notifications as read.', 'error');
+      addToast('Unable to mark notification as read.', 'error');
+    }
+  };
+
+  const deleteNotification = async (id, e) => {
+    if (e) e.stopPropagation();
+    if (!id) return;
+
+    const previousNotifications = [...notifications];
+
+    // Optimistic UI removal
+    setNotifications(prev => prev.filter(n => (n.id || n._id) !== id));
+
+    try {
+      // Delete document directly from Firestore
+      const docRef = doc(db, 'notifications', id);
+      await deleteDoc(docRef);
+
+      // Call Backend API endpoint
+      try {
+        await api.delete(`/notifications/${id}`);
+      } catch (apiErr) {
+        console.warn('Backend notification delete API warning:', apiErr);
+      }
+
+      addToast('Notification deleted', 'info');
+    } catch (err) {
+      console.error('Error deleting notification:', err);
+      setNotifications(previousNotifications);
+      addToast('Unable to delete notification.', 'error');
     }
   };
 
@@ -225,7 +248,7 @@ export default function Navbar() {
     { name: 'Dashboard',    path: '/dashboard',    icon: LayoutDashboard, show: !!user && user.role !== 'admin' },
     { name: 'Admin Console',path: '/admin/dashboard', icon: LayoutDashboard, show: !!user && user.role === 'admin' },
     { name: 'Donate Food',  path: '/donate',       icon: Gift,            show: user?.role === 'donor' },
-    { name: 'My Donations', path: '/donor-portal', icon: ClipboardList,   show: user?.role === 'donor' },
+    { name: 'My Donations', path: '/my-donations', icon: ClipboardList,   show: user?.role === 'donor' },
     { name: 'Platform Impact', path: '/impact',       icon: TrendingUp,      show: !!user && user.role !== 'admin' },
     { name: 'AI Insights',  path: '/ngo/ai-insights', icon: BrainCircuit,   show: !!user && (user.role === 'charity' || user.role === 'ngo') },
   ];
@@ -323,8 +346,8 @@ export default function Navbar() {
         {user && (
           <div className="hidden md:flex items-center gap-2">
 
-            {/* Notification Bell (Hidden for Donor role) */}
-            {user.role !== 'donor' && (
+            {/* Notification Bell */}
+            {user && (
               <div ref={notifRef} className="relative">
               <button
                 onClick={() => { setNotifOpen(!notifOpen); setProfileOpen(false); }}
@@ -377,14 +400,14 @@ export default function Navbar() {
                           <div 
                             key={n.id || n._id} 
                             onClick={() => markSingleRead(n.id || n._id)}
-                            className={`px-4 py-3 flex gap-3 items-start transition hover:bg-slate-50 cursor-pointer ${isUnread ? 'bg-emerald-50/40' : ''}`}
+                            className={`px-4 py-3 flex gap-3 items-start transition hover:bg-slate-50 cursor-pointer relative group ${isUnread ? 'bg-emerald-50/40' : ''}`}
                           >
                             <span className={`mt-0.5 text-[9px] font-extrabold uppercase tracking-wider px-2 py-0.5 rounded-md border flex-shrink-0 ${notifTypeColor(n.type)}`}>
                               {n.type || 'info'}
                             </span>
-                            <div className="flex flex-col gap-0.5 flex-1 min-w-0">
-                              {n.title && <p className="text-xs text-slate-900 font-bold leading-tight">{n.title}</p>}
-                              <p className="text-xs text-slate-600 font-medium leading-snug">{n.message || n.text}</p>
+                            <div className="flex flex-col gap-0.5 flex-1 min-w-0 pr-6">
+                              {n.title && <p className="text-xs text-slate-900 font-bold leading-tight pr-4">{n.title}</p>}
+                              <p className="text-xs text-slate-600 font-medium leading-snug pr-4">{n.message || n.text}</p>
                               <span className="text-[10px] text-slate-400">
                                 {(() => {
                                   const parsed = parseSafeDate(n.createdAt);
@@ -392,7 +415,18 @@ export default function Navbar() {
                                 })()}
                               </span>
                             </div>
-                            {isUnread && <span className="w-2 h-2 rounded-full bg-[#10B981] flex-shrink-0 mt-1.5" />}
+                            {isUnread && <span className="w-2 h-2 rounded-full bg-[#10B981] flex-shrink-0 mt-1.5 mr-6" />}
+
+                            {/* Individual Delete Button (X) */}
+                            <button
+                              type="button"
+                              onClick={(e) => deleteNotification(n.id || n._id, e)}
+                              className="absolute top-2.5 right-2.5 p-1 rounded-md text-slate-400 hover:text-rose-600 hover:bg-rose-50 transition cursor-pointer z-10"
+                              title="Delete notification"
+                              aria-label="Delete notification"
+                            >
+                              <X size={14} />
+                            </button>
                           </div>
                         );
                       })}
@@ -448,7 +482,7 @@ export default function Navbar() {
                   <div className="py-1.5">
                     {user.role === 'donor' && (
                       <>
-                        <Link to="/donor-portal" onClick={() => setProfileOpen(false)} className="flex items-center gap-2.5 px-4 py-2.5 text-sm text-slate-700 hover:bg-slate-50 hover:text-slate-900 transition font-medium">
+                        <Link to="/my-donations" onClick={() => setProfileOpen(false)} className="flex items-center gap-2.5 px-4 py-2.5 text-sm text-slate-700 hover:bg-slate-50 hover:text-slate-900 transition font-medium">
                           <ClipboardList size={15} className="text-slate-400" /> My Donations
                         </Link>
                         <Link to="/certificate" onClick={() => setProfileOpen(false)} className="flex items-center gap-2.5 px-4 py-2.5 text-sm text-slate-700 hover:bg-slate-50 hover:text-slate-900 transition font-medium">
@@ -492,7 +526,7 @@ export default function Navbar() {
 
         {/* ── Mobile: Bell + Hamburger ──────────────────────────────────── */}
         <div className="flex md:hidden items-center gap-2">
-          {user && user.role !== 'donor' && (
+          {user && (
             <div ref={notifRef} className="relative">
               <button
                 onClick={() => setNotifOpen(!notifOpen)}

@@ -4,7 +4,7 @@ import { useAuth } from '../context/AuthContext';
 import api from '../utils/api';
 import {
   Navigation, Calendar, Download, Utensils, Users, Leaf, Sparkles, MapPin, Compass, Clock,
-  AlertCircle
+  AlertCircle, BarChart2, Gift, HandHelping
 } from 'lucide-react';
 
 const FOOD_TYPE_COLORS = [
@@ -25,53 +25,74 @@ export default function ImpactPage() {
     co2: 0,
     trees: 0,
     miles: 0,
-    efficiency: [10, 15, 8, 12, 14, 18, 11],
+    efficiency: [0, 0, 0, 0, 0, 0, 0],
     foodTypeBreakdown: {},
     liveFeed: [],
+    scope: 'personal',
   });
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState('');
 
+  const currentUserId = user?.uid || user?._id || user?.id || '';
+  const isDonor = user?.role === 'donor';
+  const isNgo = user?.role === 'charity' || user?.role === 'ngo';
+  const isAdmin = user?.role === 'admin';
+
   useEffect(() => {
-    const fetchPublicStats = async () => {
+    let isMounted = true;
+    const fetchAnalytics = async () => {
       setLoading(true);
       setError('');
       try {
-        const res = await api.get('/donations/public-stats');
-        const data = res.data;
+        // Fetch personal stats for authenticated Donor/NGO users; public/global stats for Admin or guests
+        const endpoint = (user && !isAdmin) ? '/donations/stats' : '/donations/public-stats';
+        const res = await api.get(endpoint);
+        const data = res.data || {};
 
-        const meals     = data.totalMealsSaved || 0;
-        const rate      = data.redistributionRate || 0;
-        const partners  = data.activePartners || 0;
-        const co2       = data.co2Offset || 0.0;
-        const trees     = data.treesPlanted || 0;
-        const miles     = data.carMilesSaved || 0;
+        if (isMounted) {
+          const meals = data.totalMealsSaved !== undefined ? data.totalMealsSaved : (data.totalMeals || 0);
+          const rate = data.redistributionRate || 0;
+          const partners = data.activePartners !== undefined ? data.activePartners : (isDonor ? (data.ngosHelped || 0) : (data.donorsConnected || 0));
+          const co2 = data.co2Offset !== undefined ? data.co2Offset : (data.co2PreventedKg || 0.0);
+          const trees = data.treesPlanted || 0;
+          const miles = data.carMilesSaved || 0;
 
-        setStats({
-          meals,
-          rate,
-          partners,
-          co2,
-          trees,
-          miles,
-          efficiency: data.efficiencyDays || [5, 10, 8, 12, 6, 15, 10],
-          foodTypeBreakdown: data.foodTypeBreakdown || {},
-          liveFeed: data.liveFeed || [],
-        });
+          setStats({
+            meals,
+            rate,
+            partners,
+            co2,
+            trees,
+            miles,
+            efficiency: data.efficiencyDays || [0, 0, 0, 0, 0, 0, 0],
+            foodTypeBreakdown: data.foodTypeBreakdown || {},
+            liveFeed: data.liveFeed || [],
+            scope: (user && !isAdmin) ? 'personal' : 'global',
+          });
+        }
       } catch (err) {
-        console.warn('Error fetching public stats', err);
-        setError('Could not load analytics data. Please check your connection.');
+        console.warn('Error fetching analytics stats:', err);
+        if (isMounted) {
+          setError('Could not load analytics data. Please check your connection.');
+        }
       } finally {
-        setLoading(false);
+        if (isMounted) setLoading(false);
       }
     };
-    fetchPublicStats();
-  }, []);
+
+    fetchAnalytics();
+    return () => {
+      isMounted = false;
+    };
+  }, [currentUserId, user?.role, isAdmin]);
 
   // Build food type breakdown entries sorted by count
   const foodTypeEntries = Object.entries(stats.foodTypeBreakdown)
     .sort((a, b) => b[1] - a[1]);
   const totalFoodItems = foodTypeEntries.reduce((sum, [, v]) => sum + v, 0);
+
+  // Check if user has no recorded activity
+  const hasNoActivity = stats.meals === 0 && stats.rate === 0 && stats.partners === 0 && stats.co2 === 0;
 
   // Export report as CSV
   const handleExportReport = () => {
@@ -88,7 +109,7 @@ export default function ImpactPage() {
     const csv = 'data:text/csv;charset=utf-8,' + rows.map(r => r.join(',')).join('\n');
     const link = document.createElement('a');
     link.setAttribute('href', encodeURI(csv));
-    link.setAttribute('download', 'foodshare_impact_report.csv');
+    link.setAttribute('download', `foodshare_${stats.scope}_impact_report.csv`);
     document.body.appendChild(link);
     link.click();
     document.body.removeChild(link);
@@ -119,7 +140,7 @@ export default function ImpactPage() {
     const diff = expDate.getTime() - Date.now();
     if (diff <= 0) return 'Expired';
     const hours = Math.floor(diff / (1000 * 60 * 60));
-    const mins  = Math.floor((diff % (1000 * 60 * 60)) / (1000 * 60));
+    const mins = Math.floor((diff % (1000 * 60 * 60)) / (1000 * 60));
     if (hours > 0) return `${hours}h left`;
     return `${mins}m left`;
   };
@@ -131,12 +152,17 @@ export default function ImpactPage() {
       <div className="flex flex-col md:flex-row md:items-center justify-between gap-6">
         <div className="flex flex-col gap-1">
           <span className="text-xs font-bold text-[#059669] uppercase tracking-wider flex items-center gap-1.5">
-            <Sparkles size={14} className="text-[#059669]" /> Mission Intelligence
+            <Sparkles size={14} className="text-[#059669]" />
+            {isAdmin ? 'Global Platform Intelligence' : 'Personal Impact Intelligence'}
           </span>
           <h1 className="text-4xl font-extrabold text-slate-900 tracking-tight mt-1">
             Impact <span className="text-[#059669]">Analytics</span>
           </h1>
-          <p className="text-slate-500 text-sm mt-1">Real-time data from our AI-driven food redistribution network across the city.</p>
+          <p className="text-slate-500 text-sm mt-1">
+            {isAdmin 
+              ? 'Platform-wide live data aggregated across all food redistribution operations.'
+              : 'Your personal real-time impact metrics from your food redistribution activity.'}
+          </p>
         </div>
 
         {/* Date Selector & Export Actions */}
@@ -162,6 +188,32 @@ export default function ImpactPage() {
         </div>
       )}
 
+      {/* Empty State Banner for New User with 0 activity */}
+      {!loading && !isAdmin && hasNoActivity && (
+        <div className="bg-gradient-to-r from-emerald-50 via-teal-50 to-emerald-50 border border-emerald-200/80 rounded-3xl p-6 sm:p-8 flex flex-col sm:flex-row items-start sm:items-center justify-between gap-6 shadow-sm">
+          <div className="flex items-start gap-4">
+            <div className="w-12 h-12 rounded-2xl bg-[#059669]/10 text-[#059669] flex items-center justify-center flex-shrink-0 mt-1">
+              <Sparkles size={24} />
+            </div>
+            <div className="flex flex-col gap-1">
+              <h3 className="text-xl font-bold text-slate-900">Your impact journey starts here.</h3>
+              <p className="text-slate-600 text-sm max-w-xl">
+                {isDonor 
+                  ? 'No impact data yet. Donate surplus food to start making an impact.'
+                  : 'No impact data yet. Claim and distribute surplus food to start making an impact.'}
+              </p>
+            </div>
+          </div>
+          <Link
+            to={isDonor ? '/donate' : '/ngo-dashboard'}
+            className="bg-[#059669] hover:bg-[#047857] text-white text-xs font-extrabold px-6 py-3.5 rounded-xl shadow-md shadow-emerald-500/20 transition-all duration-200 flex items-center gap-2 whitespace-nowrap"
+          >
+            {isDonor ? <Gift size={16} /> : <HandHelping size={16} />}
+            {isDonor ? 'Donate Surplus Food' : 'Claim Food Missions'}
+          </Link>
+        </div>
+      )}
+
       {/* 4 Stats Cards Grid */}
       <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-6 mt-2">
         
@@ -174,8 +226,8 @@ export default function ImpactPage() {
           <span className="text-4xl font-black text-slate-900 leading-tight">
             {loading ? <span className="animate-pulse text-slate-300">—</span> : stats.meals}
           </span>
-          <div className="text-[10px] text-[#059669] font-bold flex items-center gap-1 mt-1">
-            <span>&uarr; +12% this month</span>
+          <div className="text-[10px] text-slate-400 font-bold flex items-center gap-1 mt-1">
+            <span>{stats.meals > 0 ? '• Verified personal impact' : '• No activity recorded yet'}</span>
           </div>
         </div>
 
@@ -189,7 +241,7 @@ export default function ImpactPage() {
             {loading ? <span className="animate-pulse text-slate-300">—</span> : `${stats.rate}%`}
           </span>
           <div className="text-[10px] text-slate-400 font-bold flex items-center gap-1 mt-1">
-            <span>&nearr; of all donations claimed</span>
+            <span>{stats.rate > 0 ? '• Of your listings claimed' : '• 0% claimed'}</span>
           </div>
         </div>
 
@@ -202,8 +254,8 @@ export default function ImpactPage() {
           <span className="text-4xl font-black text-slate-900 leading-tight">
             {loading ? <span className="animate-pulse text-slate-300">—</span> : stats.partners}
           </span>
-          <div className="text-[10px] text-[#059669] font-bold flex items-center gap-1 mt-1">
-            <span>&uarr; Registered users</span>
+          <div className="text-[10px] text-slate-400 font-bold flex items-center gap-1 mt-1">
+            <span>{isDonor ? '• NGOs connected' : '• Donors connected'}</span>
           </div>
         </div>
 
@@ -219,7 +271,7 @@ export default function ImpactPage() {
               : `${stats.co2.toFixed(1)} kg`}
           </span>
           <div className="text-[10px] text-emerald-600 font-bold flex items-center gap-1 mt-1">
-            <span>&bull; Lifetime impact</span>
+            <span>&bull; Environmental offset</span>
           </div>
         </div>
 
@@ -241,28 +293,36 @@ export default function ImpactPage() {
             </div>
           </div>
 
-          {/* Bar Chart Canvas */}
-          <div className="flex items-end justify-between h-44 px-2">
-            {stats.efficiency.map((val, idx) => {
-              const maxVal = Math.max(...stats.efficiency, 10);
-              const heightPct = (val / maxVal) * 100;
-              return (
-                <div key={idx} className="flex flex-col items-center gap-2 flex-1 group relative">
-                  {/* Tooltip */}
-                  <div className="absolute bottom-full mb-1 bg-slate-900 text-white text-[10px] font-bold py-1 px-2 rounded-lg opacity-0 group-hover:opacity-100 transition-opacity pointer-events-none z-10 whitespace-nowrap">
-                    {val}% success
+          {/* Bar Chart Canvas with Empty State Check */}
+          {stats.efficiency.every(v => v === 0) ? (
+            <div className="flex flex-col items-center justify-center h-44 bg-slate-50/60 rounded-2xl border border-dashed border-slate-200 text-center p-6 gap-2">
+              <BarChart2 size={28} className="text-slate-300" />
+              <span className="text-xs font-bold text-slate-500">No activity data yet</span>
+              <span className="text-[11px] text-slate-400">Complete food redistribution events to view daily efficiency trends.</span>
+            </div>
+          ) : (
+            <div className="flex items-end justify-between h-44 px-2">
+              {stats.efficiency.map((val, idx) => {
+                const maxVal = Math.max(...stats.efficiency, 10);
+                const heightPct = (val / maxVal) * 100;
+                return (
+                  <div key={idx} className="flex flex-col items-center gap-2 flex-1 group relative">
+                    {/* Tooltip */}
+                    <div className="absolute bottom-full mb-1 bg-slate-900 text-white text-[10px] font-bold py-1 px-2 rounded-lg opacity-0 group-hover:opacity-100 transition-opacity pointer-events-none z-10 whitespace-nowrap">
+                      {val}% success
+                    </div>
+                    <div className="w-12 bg-slate-50 rounded-full overflow-hidden h-28 relative flex items-end">
+                      <div 
+                        className="w-full bg-[#059669] rounded-full transition-all duration-500"
+                        style={{ height: `${Math.max(heightPct, val > 0 ? 8 : 0)}%` }}
+                      />
+                    </div>
+                    <span className="text-[10px] font-bold text-slate-400 uppercase">Day {idx + 1}</span>
                   </div>
-                  <div className="w-12 bg-slate-50 rounded-full overflow-hidden h-28 relative flex items-end">
-                    <div 
-                      className="w-full bg-[#059669] rounded-full transition-all duration-500"
-                      style={{ height: `${Math.max(heightPct, 8)}%` }}
-                    />
-                  </div>
-                  <span className="text-[10px] font-bold text-slate-400 uppercase">Day {idx + 1}</span>
-                </div>
-              );
-            })}
-          </div>
+                );
+              })}
+            </div>
+          )}
         </div>
 
         {/* Carbon Saved Circular Leaf Card */}
@@ -273,7 +333,11 @@ export default function ImpactPage() {
           <div>
             <h3 className="font-black text-slate-900 text-xl">Carbon Saved</h3>
             <p className="text-slate-400 text-xs mt-2 leading-relaxed px-4">
-              Preventing food from reaching landfills has mitigated methane emissions equivalent to:
+              {stats.co2 > 0
+                ? 'Preventing food from reaching landfills has mitigated methane emissions equivalent to:'
+                : isDonor
+                  ? 'Start donating food to see your environmental impact.'
+                  : 'Start claiming food to see your environmental impact.'}
             </p>
           </div>
 
@@ -314,7 +378,9 @@ export default function ImpactPage() {
           ) : foodTypeEntries.length === 0 ? (
             <div className="flex flex-col items-center justify-center py-6 gap-2 text-slate-400">
               <Utensils size={24} className="text-slate-300" />
-              <span className="text-xs font-semibold">No donations posted yet</span>
+              <span className="text-xs font-semibold">
+                {isDonor ? 'No donations posted yet' : 'No claimed food items yet'}
+              </span>
             </div>
           ) : (
             <div className="flex flex-col gap-3 py-1">
@@ -351,8 +417,10 @@ export default function ImpactPage() {
           </div>
           <p className="text-xs text-slate-300 leading-relaxed">
             {stats.rate > 0
-              ? `System detected a peak efficiency of ${stats.rate}% today. Continuing to distribute surplus food in highly active zones will increase overall successful deliveries.`
-              : 'Start posting donations to activate AI optimization insights. The system will learn and improve redistribution efficiency with each listing.'}
+              ? `System detected a peak efficiency of ${stats.rate}% for your activity. Continuing to distribute surplus food in highly active zones will increase overall successful deliveries.`
+              : isDonor
+                ? 'Start posting donations to activate AI optimization insights. The system will learn and improve redistribution efficiency with each listing.'
+                : 'Start claiming available donations to activate AI optimization insights and routing.'}
           </p>
           <a href="#" onClick={(e) => e.preventDefault()} className="text-emerald-400 text-xs font-bold uppercase tracking-wider hover:underline flex items-center gap-1 mt-2">
             Apply Optimization &rarr;
@@ -362,7 +430,9 @@ export default function ImpactPage() {
         {/* Live City Feed — REAL data from API */}
         <div className="bg-white border border-slate-100 rounded-[32px] p-6 shadow-sm flex flex-col gap-4 min-h-[200px]">
           <div className="flex items-center justify-between border-b border-slate-50 pb-2">
-            <h3 className="font-extrabold text-slate-900 text-sm">Live City Feed</h3>
+            <h3 className="font-extrabold text-slate-900 text-sm">
+              {stats.scope === 'personal' ? 'Your Activity Feed' : 'Live City Feed'}
+            </h3>
             <span className="text-[10px] bg-emerald-100 text-emerald-700 font-extrabold px-2 py-0.5 rounded-md uppercase tracking-wider flex items-center gap-1">
               <span className="w-1.5 h-1.5 rounded-full bg-emerald-500 animate-pulse" />
               Live
@@ -413,15 +483,15 @@ export default function ImpactPage() {
           ) : (
             <div className="flex-1 flex flex-col items-center justify-center border border-dashed border-slate-200 rounded-2xl py-6 px-4 text-center my-1 bg-slate-50/50">
               <Compass className="text-slate-300 mb-2" size={24} />
-              <span className="text-xs font-bold text-slate-400">No live donations available</span>
+              <span className="text-xs font-bold text-slate-400">No activity feed items yet</span>
             </div>
           )}
 
           <Link
-            to="/ngo-dashboard"
+            to={isDonor ? "/my-donations" : "/ngo-dashboard"}
             className="w-full bg-[#0F172A] hover:bg-[#1E293B] text-white text-center text-xs font-bold py-2.5 rounded-xl transition shadow-sm"
           >
-            View Full Map Activity
+            {isDonor ? "Manage My Donations" : "View Full Map Activity"}
           </Link>
         </div>
 

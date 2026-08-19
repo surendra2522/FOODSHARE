@@ -77,27 +77,18 @@ router.patch('/read-all', protect, async (req, res) => {
                         (nUserId === 'admin' && userRole === 'admin');
 
       const readBy = Array.isArray(data.readBy) ? data.readBy.map(String) : [];
-      const alreadyRead = (nUserId === userId)
-        ? !!(data.isRead || data.read || readBy.includes(userId))
-        : readBy.includes(userId);
+      const alreadyRead = !!(data.isRead || data.read || readBy.includes(userId));
 
       if (isForUser && !alreadyRead) {
         const nowIso = new Date().toISOString();
         const updatedReadBy = Array.from(new Set([...readBy, userId]));
-        if (nUserId === userId) {
-          batch.update(docSnap.ref, {
-            isRead: true,
-            read: true,
-            readAt: nowIso,
-            updatedAt: nowIso,
-            readBy: updatedReadBy
-          });
-        } else {
-          batch.update(docSnap.ref, {
-            readBy: updatedReadBy,
-            updatedAt: nowIso
-          });
-        }
+        batch.update(docSnap.ref, {
+          isRead: true,
+          read: true,
+          readAt: nowIso,
+          updatedAt: nowIso,
+          readBy: updatedReadBy
+        });
         count++;
       }
     });
@@ -139,29 +130,41 @@ router.patch('/:id/read', protect, async (req, res) => {
     }
 
     const data = docSnap.data();
-    const nUserId = String(data.userId || '');
     const readBy = Array.isArray(data.readBy) ? data.readBy : [];
     const nowIso = new Date().toISOString();
 
-    if (nUserId === userId) {
-      await docRef.update({
-        isRead: true,
-        read: true,
-        readAt: nowIso,
-        updatedAt: nowIso,
-        readBy: Array.from(new Set([...readBy, userId]))
-      });
-    } else {
-      await docRef.update({
-        readBy: Array.from(new Set([...readBy, userId])),
-        updatedAt: nowIso
-      });
-    }
+    await docRef.update({
+      isRead: true,
+      read: true,
+      readAt: nowIso,
+      updatedAt: nowIso,
+      readBy: Array.from(new Set([...readBy, userId]))
+    });
 
     return res.json({ success: true, message: 'Notification marked as read' });
   } catch (error) {
     console.error('Error marking notification read:', error);
     return res.status(500).json({ success: false, message: 'Unable to mark notifications as read.' });
+  }
+});
+
+// @desc    Delete single notification document
+// @route   DELETE /api/notifications/:id
+// @access  Private
+router.delete('/:id', protect, async (req, res) => {
+  try {
+    const docRef = db.collection('notifications').doc(req.params.id);
+    const docSnap = await docRef.get();
+
+    if (!docSnap.exists) {
+      return res.status(404).json({ success: false, message: 'Notification not found' });
+    }
+
+    await docRef.delete();
+    return res.json({ success: true, message: 'Notification deleted successfully' });
+  } catch (error) {
+    console.error('Error deleting notification:', error);
+    return res.status(500).json({ success: false, message: 'Unable to delete notification.' });
   }
 });
 

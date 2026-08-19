@@ -1,0 +1,85 @@
+rules_version = '2';
+service cloud.firestore {
+  match /databases/{database}/documents {
+
+    // Helper functions for security validation
+    function isAuthenticated() {
+      return request.auth != null;
+    }
+    
+    function getUserData() {
+      return get(/databases/$(database)/documents/users/$(request.auth.uid)).data;
+    }
+    
+    function isNgo() {
+      return isAuthenticated() && 
+        (getUserData().role == 'charity' || getUserData().role == 'ngo');
+    }
+    
+    function isDonor() {
+      return isAuthenticated() && getUserData().role == 'donor';
+    }
+    
+    function isAdmin() {
+      return isAuthenticated() && getUserData().role == 'admin';
+    }
+
+    match /users/{userId} {
+      allow read: if isAuthenticated();
+      allow write: if isAuthenticated() && (request.auth.uid == userId || isAdmin());
+    }
+
+    match /donations/{donationId} {
+      // Security rule enforcement for Exclusive Best-NGO-First donation read access:
+      // 1. Admin can read all.
+      // 2. Donor owner can read own created donations.
+      // 3. NGO can read ONLY if not explicitly rejected AND matches current routing stage authorization.
+      allow read: if isAuthenticated() && (
+        isAdmin() ||
+        resource.data.donorId == request.auth.uid ||
+        resource.data.donor == request.auth.uid ||
+        (isNgo() && (
+          !(request.auth.uid in resource.data.get('rejectedNgoIds', [])) &&
+          (
+            // EXCLUSIVE Stage: Only the selected assigned NGO can read
+            (resource.data.get('routingStage', 'OPEN') == 'EXCLUSIVE' && resource.data.get('assignedNgoId', '') == request.auth.uid) ||
+            // OPEN Stage: All non-rejected eligible NGOs can read
+            (resource.data.get('routingStage', 'OPEN') == 'OPEN') ||
+            // COMPLETED / Accepted Stage: Assigned NGO can read
+            (resource.data.status != 'Pending' && resource.data.status != 'available' && resource.data.get('assignedNgoId', '') == request.auth.uid) ||
+            // Backward-compatible fallback for legacy donations
+            (resource.data.get('visibilityStage', 'ALL') == 'ALL')
+          )
+        ))
+      );
+
+      // Creation allowed by authenticated donors
+      allow create: if isDonor();
+
+      // Updates allowed by donor owner, assigned NGO, or admin
+      allow update: if isAuthenticated() && (
+        isAdmin() ||
+        resource.data.donorId == request.auth.uid ||
+        (isNgo() && (
+          // Claim action when Pending
+          (resource.data.status == 'Pending' && request.resource.data.status == 'Accepted' && request.resource.data.assignedNgoId == request.auth.uid) ||
+          // Reject action
+          (request.auth.uid in request.resource.data.get('rejectedNgoIds', [])) ||
+          // Status updates by assigned NGO
+          resource.data.assignedNgoId == request.auth.uid
+        ))
+      );
+
+      allow delete: if isAdmin() || (isDonor() && resource.data.donorId == request.auth.uid);
+    }
+
+    match /notifications/{notificationId} {
+      allow read: if isAuthenticated() && (
+        resource.data.userId == request.auth.uid ||
+        resource.data.userId == 'all' ||
+        isAdmin()
+      );
+      allow create, update: if isAuthenticated();
+    }
+  }
+}

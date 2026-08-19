@@ -1532,6 +1532,7 @@ export default function AdminDashboard() {
                         <th className="py-3.5 px-5">Quantity</th>
                         <th className="py-3.5 px-5">Donor (Supplier)</th>
                         <th className="py-3.5 px-5">Claimant (NGO)</th>
+                        <th className="py-3.5 px-5">Visibility Routing</th>
                         <th className="py-3.5 px-5">Status</th>
                         <th className="py-3.5 px-5 text-right">Actions</th>
                       </tr>
@@ -1564,6 +1565,33 @@ export default function AdminDashboard() {
                               ) : (
                                 <span className="text-slate-400 italic">Unclaimed</span>
                               )}
+                            </td>
+                            <td className="py-3.5 px-5">
+                              {(() => {
+                                const rStage = (d.routingStage || (d.visibilityStage === 'NEARBY' ? 'EXCLUSIVE' : 'OPEN')).toUpperCase();
+                                const recNgo = d.recommendedNgoName || d.assignedNgoName || 'Verified Partner';
+                                const score = d.matchScore ? `${d.matchScore}%` : 'N/A';
+                                const expires = parseSafeDate(d.routingExpiresAt || d.nextExpansionAt);
+                                const expiresStr = expires ? expires.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' }) : '--';
+
+                                return (
+                                  <div className="flex flex-col gap-0.5">
+                                    <span className={`inline-flex items-center px-2 py-0.5 rounded text-[8px] font-black uppercase w-max ${
+                                      rStage === 'EXCLUSIVE' ? 'bg-emerald-100 text-emerald-800 border border-emerald-200' :
+                                      rStage === 'COMPLETED' ? 'bg-blue-100 text-blue-800 border border-blue-200' :
+                                      'bg-slate-100 text-slate-700 border border-slate-200'
+                                    }`}>
+                                      {rStage} {rStage === 'EXCLUSIVE' && `(${score})`}
+                                    </span>
+                                    <span className="text-[9px] text-slate-600 font-bold truncate max-w-[120px]">
+                                      Rec: {recNgo}
+                                    </span>
+                                    {rStage === 'EXCLUSIVE' && expiresStr !== '--' && (
+                                      <span className="text-[9px] text-amber-600 font-medium">Expires: {expiresStr}</span>
+                                    )}
+                                  </div>
+                                );
+                              })()}
                             </td>
                             <td className="py-3.5 px-5">
                               <span className={`inline-flex items-center px-2 py-0.5 rounded-full text-[9px] font-bold ${

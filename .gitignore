@@ -28,3 +28,11 @@ scratch/
 **/.gradle/
 Vulnerability Test Results/
 *.xlsx
+uploads/
+**/uploads/
+backend/check_storage_*.js
+frontend/src/diagnose_*.js
+frontend/src/inspect_*.js
+frontend/src/seed_*.js
+frontend/src/test_*.js
+frontend/src/update_*.js

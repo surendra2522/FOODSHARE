@@ -7,7 +7,7 @@ import {
   onAuthStateChanged, 
   sendPasswordResetEmail 
 } from 'firebase/auth';
-import { doc, getDoc, setDoc } from 'firebase/firestore';
+import { doc, getDoc, setDoc, collection, query, where, getDocs, limit } from 'firebase/firestore';
 
 const AuthContext = createContext(null);
 
@@ -64,6 +64,55 @@ export const getUserDisplayName = (userObj, fallback = 'User') => {
   return fallback;
 };
 
+const fetchOrCreateUserProfile = async (firebaseUser, defaultRole = 'donor') => {
+  if (!firebaseUser || !firebaseUser.uid) return null;
+  const uid = firebaseUser.uid;
+  const userRef = doc(db, 'users', uid);
+
+  try {
+    const userDoc = await getDoc(userRef);
+    if (userDoc.exists()) {
+      return userDoc.data();
+    }
+
+    // Fallback email lookup if doc at users/{uid} does not exist
+    if (firebaseUser.email) {
+      console.log(`users/${uid} not found. Searching by email: ${firebaseUser.email}`);
+      const qSnap = await getDocs(query(collection(db, 'users'), where('email', '==', firebaseUser.email.trim()), limit(1)));
+      if (!qSnap.empty) {
+        const foundDocData = qSnap.docs[0].data();
+        const migratedProfile = { ...foundDocData, uid };
+        await setDoc(userRef, migratedProfile, { merge: true });
+        return migratedProfile;
+      }
+    }
+
+    // Auto-create minimal profile if document missing
+    console.log(`Auto-creating missing profile for ${firebaseUser.email} at users/${uid}`);
+    const resolvedName = firebaseUser.displayName || (firebaseUser.email ? firebaseUser.email.split('@')[0] : 'User');
+    const newProfile = {
+      uid,
+      email: firebaseUser.email || '',
+      name: resolvedName,
+      displayName: resolvedName,
+      fullName: resolvedName,
+      role: defaultRole,
+      organization: '',
+      address: '',
+      phone: '',
+      isSuspended: false,
+      isActive: true,
+      ngoVerificationStatus: defaultRole === 'ngo' ? 'pending' : 'verified',
+      createdAt: new Date().toISOString(),
+    };
+    await setDoc(userRef, newProfile, { merge: true });
+    return newProfile;
+  } catch (err) {
+    console.error('Error fetching or creating user profile:', err);
+    return null;
+  }
+};
+
 export const AuthProvider = ({ children }) => {
   const [user, setUser] = useState(null);
   const [loading, setLoading] = useState(true);
@@ -78,21 +127,25 @@ export const AuthProvider = ({ children }) => {
       clearTimeout(safetyTimer);
       if (firebaseUser) {
         try {
-          const userDoc = await getDoc(doc(db, 'users', firebaseUser.uid));
-          const userData = userDoc.exists() ? userDoc.data() : {};
+          const userData = await fetchOrCreateUserProfile(firebaseUser) || {};
+          const rawRole = (userData.role || 'donor').toLowerCase().trim();
+          const normalizedRole = (rawRole === 'charity') ? 'ngo' : rawRole;
+          const resolvedName = userData.name || userData.fullName || userData.displayName || firebaseUser.displayName || 'User';
+
           setUser({
             uid: firebaseUser.uid,
             _id: firebaseUser.uid,
             id: firebaseUser.uid,
             email: firebaseUser.email,
-            displayName: userData.displayName || firebaseUser.displayName || '',
-            name: userData.name || firebaseUser.displayName || '',
-            fullName: userData.fullName || '',
-            role: userData.role || 'donor',
+            displayName: userData.displayName || resolvedName,
+            name: resolvedName,
+            fullName: userData.fullName || resolvedName,
+            role: normalizedRole,
             organization: userData.organization || '',
             address: userData.address || '',
             phone: userData.phone || '',
             ...userData,
+            role: normalizedRole,
           });
         } catch (err) {
           console.error('Error fetching user profile from Firestore:', err);
@@ -120,21 +173,26 @@ export const AuthProvider = ({ children }) => {
     try {
       const userCredential = await signInWithEmailAndPassword(auth, email, password);
       const uid = userCredential.user.uid;
-      const userDoc = await getDoc(doc(db, 'users', uid));
-      const userData = userDoc.exists() ? userDoc.data() : {};
+      const targetRole = (role === 'charity' || role === 'ngo') ? 'ngo' : (role || 'donor');
+      const userData = await fetchOrCreateUserProfile(userCredential.user, targetRole) || {};
+
+      const rawRole = (userData.role || targetRole).toLowerCase().trim();
+      const normalizedRole = (rawRole === 'charity') ? 'ngo' : rawRole;
+      const resolvedName = userData.name || userData.fullName || userData.displayName || userCredential.user.displayName || 'User';
 
       const updatedUser = {
         uid,
         _id: uid,
         id: uid,
         email: userCredential.user.email,
-        displayName: userData.displayName || userCredential.user.displayName || '',
-        name: userData.name || userCredential.user.displayName || '',
-        fullName: userData.fullName || '',
-        role: userData.role || role || 'donor',
+        displayName: userData.displayName || resolvedName,
+        name: resolvedName,
+        fullName: userData.fullName || resolvedName,
+        role: normalizedRole,
         organization: userData.organization || '',
         address: userData.address || '',
         ...userData,
+        role: normalizedRole,
       };
       setUser(updatedUser);
       return { success: true, user: updatedUser };
@@ -149,22 +207,34 @@ export const AuthProvider = ({ children }) => {
       const userCredential = await createUserWithEmailAndPassword(auth, email, password);
       const uid = userCredential.user.uid;
 
+      const rawRole = (role || 'donor').toLowerCase().trim();
+      const normalizedRole = (rawRole === 'charity') ? 'ngo' : rawRole;
+      const resolvedName = name || displayName || fullName || 'User';
+
+      const rawLat = userData.latitude ?? userData.lat ?? userData.location?.latitude ?? userData.location?.lat;
+      const rawLng = userData.longitude ?? userData.lng ?? userData.location?.longitude ?? userData.location?.lng;
+      const parsedLat = rawLat !== undefined ? parseFloat(rawLat) : (normalizedRole === 'ngo' ? 17.4129 : undefined);
+      const parsedLng = rawLng !== undefined ? parseFloat(rawLng) : (normalizedRole === 'ngo' ? 78.4452 : undefined);
+
       const newProfile = {
+        uid,
         email,
-        name: name || displayName || 'User',
-        displayName: displayName || name || '',
-        fullName: fullName || '',
-        role: role || 'donor',
+        name: resolvedName,
+        displayName: displayName || resolvedName,
+        fullName: fullName || resolvedName,
+        role: normalizedRole,
         organization: organization || '',
         address: address || '',
         phone: phone || '',
+        ...(parsedLat !== undefined && !isNaN(parsedLat) ? { latitude: parsedLat } : {}),
+        ...(parsedLng !== undefined && !isNaN(parsedLng) ? { longitude: parsedLng } : {}),
         isSuspended: false,
         isActive: true,
-        ngoVerificationStatus: (role === 'charity' || role === 'ngo') ? 'pending' : 'verified',
+        ngoVerificationStatus: normalizedRole === 'ngo' ? 'pending' : 'verified',
         createdAt: new Date().toISOString(),
       };
 
-      await setDoc(doc(db, 'users', uid), newProfile);
+      await setDoc(doc(db, 'users', uid), newProfile, { merge: true });
 
       const createdUser = {
         uid,

@@ -21,6 +21,7 @@ import AdminLogin from './pages/AdminLogin';
 import AdminDashboard from './pages/AdminDashboard';
 import Analytics from './pages/Analytics';
 import DonorPortal from './pages/DonorPortal';
+import MyDonations from './pages/MyDonations';
 import ImpactPage from './pages/ImpactPage';
 import Profile from './pages/Profile';
 import DonationSuccess from './pages/DonationSuccess';
@@ -179,12 +180,21 @@ function AppContent() {
             element={
               <PrivateRoute>
                 <DonorRoute>
-                  <DonorPortal />
+                  <MyDonations />
                 </DonorRoute>
               </PrivateRoute>
             }
           />
-          <Route path="/my-donations" element={<Navigate to="/donor-portal" replace />} />
+          <Route
+            path="/my-donations"
+            element={
+              <PrivateRoute>
+                <DonorRoute>
+                  <MyDonations />
+                </DonorRoute>
+              </PrivateRoute>
+            }
+          />
           <Route
             path="/impact"
             element={

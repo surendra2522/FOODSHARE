@@ -135,12 +135,25 @@ export default function Dashboard() {
 
   const isDonor = user?.role === 'donor';
 
+  const currentDonorId = String(user?.uid || user?._id || user?.id || '');
+  const currentDonorEmail = String(user?.email || '').toLowerCase();
+
   const displayedItems = isDonor
     ? items.filter(i => {
-        const donorId = i.donorId || i.donor?._id || i.donor?.id || i.donor;
-        return donorId && String(donorId) === String(user?.uid || user?._id || user?.id);
+        if (i.deleted) return false;
+        const docDonorId = String(i.donorId || i.donor?._id || i.donor?.id || i.donor || '');
+        const docDonorEmail = String(i.donorEmail || i.donor?.email || '').toLowerCase();
+        
+        const isIdMatch = currentDonorId && docDonorId && (
+          docDonorId === String(user?.uid) ||
+          docDonorId === String(user?._id) ||
+          docDonorId === String(user?.id) ||
+          docDonorId === currentDonorId
+        );
+        const isEmailMatch = currentDonorEmail && docDonorEmail && docDonorEmail === currentDonorEmail;
+        return isIdMatch || isEmailMatch;
       })
-    : items.filter(i => i.status === 'Pending' || i.status === 'pending' || i.status === 'available');
+    : items.filter(i => !i.deleted && ['pending', 'available', 'posted', 'created', 'new', 'unassigned'].includes(String(i.status || '').toLowerCase()));
 
   const calculatedMeals = displayedItems.reduce((acc, d) => {
     const match = String(d.quantity || '').match(/(\d+(\.\d+)?)/);

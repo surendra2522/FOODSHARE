@@ -4,6 +4,7 @@ import { useAuth } from '../context/AuthContext';
 import { useToast } from '../context/ToastContext';
 import api from '../utils/api';
 import { db } from '../lib/firebase';
+import { isDonationVisibleToNgo, calculateDistanceKm, ROUTING_CONFIG } from '../utils/routingConfig';
 import { 
   collection, onSnapshot, query, where, orderBy, doc, getDocs, updateDoc, serverTimestamp 
 } from 'firebase/firestore';
@@ -71,6 +72,53 @@ const volunteerMarkerIcon = new L.DivIcon({
   iconAnchor: [14, 38]
 });
 
+// Custom Leaflet Marker icon for Claimed Donations (Orange)
+const orangeMarkerIcon = new L.DivIcon({
+  className: 'custom-claimed-marker',
+  html: `
+    <div style="position: relative; display: flex; flex-direction: column; align-items: center;">
+      <div style="background-color: #F97316; padding: 8px; border-radius: 50%; border: 2px solid white; box-shadow: 0 4px 6px -1px rgb(0 0 0 / 0.1); display: flex; align-items: center; justify-content: center; color: white;">
+        <svg xmlns="http://www.w3.org/2000/svg" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round"><path d="M20 10c0 6-8 12-8 12s-8-6-8-12a8 8 0 0 1 16 0Z"/><circle cx="12" cy="10" r="3"/></svg>
+      </div>
+      <div style="width: 2px; height: 8px; background-color: #F97316; box-shadow: 0 4px 6px -1px rgb(0 0 0 / 0.1);"></div>
+    </div>
+  `,
+  iconSize: [28, 38],
+  iconAnchor: [14, 38]
+});
+
+// Custom Leaflet Marker icon for Completed Donations (Blue)
+const blueMarkerIcon = new L.DivIcon({
+  className: 'custom-completed-marker',
+  html: `
+    <div style="position: relative; display: flex; flex-direction: column; align-items: center;">
+      <div style="background-color: #3B82F6; padding: 8px; border-radius: 50%; border: 2px solid white; box-shadow: 0 4px 6px -1px rgb(0 0 0 / 0.1); display: flex; align-items: center; justify-content: center; color: white;">
+        <svg xmlns="http://www.w3.org/2000/svg" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round"><path d="M20 10c0 6-8 12-8 12s-8-6-8-12a8 8 0 0 1 16 0Z"/><circle cx="12" cy="10" r="3"/></svg>
+      </div>
+      <div style="width: 2px; height: 8px; background-color: #3B82F6; box-shadow: 0 4px 6px -1px rgb(0 0 0 / 0.1);"></div>
+    </div>
+  `,
+  iconSize: [28, 38],
+  iconAnchor: [14, 38]
+});
+
+// Helper component to auto-fit bounds around all available markers
+function AutoFitBounds({ markers }) {
+  const map = useMap();
+  useEffect(() => {
+    if (!markers || markers.length === 0) return;
+    if (markers.length === 1) {
+      map.flyTo(markers[0], 14, { duration: 0.8 });
+    } else {
+      const bounds = L.latLngBounds(markers);
+      if (bounds.isValid()) {
+        map.fitBounds(bounds, { padding: [40, 40], maxZoom: 15 });
+      }
+    }
+  }, [markers, map]);
+  return null;
+}
+
 // Helper component to pan Leaflet map
 function ChangeView({ center, zoom }) {
   const map = useMap();
@@ -91,6 +139,86 @@ export default function NgoDashboard() {
   const [selectedActiveMission, setSelectedActiveMission] = useState(null);
   const [showNotification, setShowNotification] = useState(false);
   const [error, setError] = useState('');
+  const [ngoTab, setNgoTab] = useState('active'); // 'active' | 'distributed'
+
+  // Geocoded coordinates cache for address-only donations
+  const [geocodedMap, setGeocodedMap] = useState({});
+
+  const getDonationCoords = (d) => {
+    const lat = parseFloat(d.latitude ?? d.location?.latitude ?? d.coords?.lat ?? d.coords?.latitude ?? d.lat);
+    const lng = parseFloat(d.longitude ?? d.location?.longitude ?? d.coords?.lng ?? d.coords?.longitude ?? d.lng);
+    if (!isNaN(lat) && !isNaN(lng) && (lat !== 0 || lng !== 0)) {
+      return [lat, lng];
+    }
+    const docId = d._id || d.id;
+    if (docId && geocodedMap[docId]) {
+      return geocodedMap[docId];
+    }
+    return null;
+  };
+
+  // Asynchronous address geocoder for donations with pickupAddress but missing coords
+  useEffect(() => {
+    if (donations.length === 0) return;
+    donations.forEach(async (d) => {
+      const docId = d._id || d.id;
+      const addr = d.pickupAddress || d.address;
+      if (!docId || !addr || geocodedMap[docId]) return;
+      const existingCoords = getDonationCoords(d);
+      if (existingCoords) return;
+
+      try {
+        const res = await fetch(`https://nominatim.openstreetmap.org/search?format=json&q=${encodeURIComponent(addr)}`, {
+          headers: { 'Accept-Language': 'en' }
+        });
+        const data = await res.json();
+        if (data && data[0] && data[0].lat && data[0].lon) {
+          const lat = parseFloat(data[0].lat);
+          const lng = parseFloat(data[0].lon);
+          setGeocodedMap(prev => ({ ...prev, [docId]: [lat, lng] }));
+        }
+      } catch (err) {
+        console.warn('Geocoding warning for address:', addr, err);
+      }
+    });
+  }, [donations]);
+
+  // Auto-sync NGO location to Firestore if missing
+  useEffect(() => {
+    if (!user || !db) return;
+    const uid = user.uid || user._id || user.id;
+    if (!uid) return;
+
+    const currentLat = Number(user.latitude ?? user.lat);
+    const currentLng = Number(user.longitude ?? user.lng);
+
+    if (isNaN(currentLat) || isNaN(currentLng) || currentLat === 0 || currentLng === 0) {
+      if (navigator.geolocation) {
+        navigator.geolocation.getCurrentPosition(async (pos) => {
+          const lat = pos.coords.latitude;
+          const lng = pos.coords.longitude;
+          try {
+            await updateDoc(doc(db, 'users', uid), {
+              latitude: lat,
+              longitude: lng,
+              updatedAt: new Date().toISOString()
+            });
+            console.log(`[NGO DASHBOARD] Auto-synced NGO location for ${uid}: Lat ${lat}, Lng ${lng}`);
+          } catch (e) {
+            console.warn('Failed to auto-sync NGO location:', e);
+          }
+        }, async () => {
+          try {
+            await updateDoc(doc(db, 'users', uid), {
+              latitude: 17.4129,
+              longitude: 78.4452,
+              updatedAt: new Date().toISOString()
+            });
+          } catch (e) {}
+        });
+      }
+    }
+  }, [user]);
 
   // Feed search & refresh state
   const [searchTerm, setSearchTerm] = useState('');
@@ -128,7 +256,7 @@ export default function NgoDashboard() {
   const selectedMissionId = selectedActiveMission?._id || selectedActiveMission?.id || '';
   const selectedExpiryTime = selectedActiveMission?.expiryTime || '';
 
-  const parseSafeDate = (value) => {
+  const parseSafeDate = (value, baseDateVal = null) => {
     if (!value) return null;
     try {
       let d = null;
@@ -138,7 +266,17 @@ export default function NgoDashboard() {
         d = value;
       } else if (typeof value === 'object' && typeof value.seconds === 'number') {
         d = new Date(value.seconds * 1000);
-      } else if (typeof value === 'string' || typeof value === 'number') {
+      } else if (typeof value === 'string') {
+        const match = value.match(/^(\d+(\.\d+)?)\s*(hour|hr|h|day|d)/i);
+        if (match) {
+          const num = parseFloat(match[1]);
+          const unit = match[3].toLowerCase();
+          const mult = unit.startsWith('day') || unit.startsWith('d') ? 24 * 3600 * 1000 : 3600 * 1000;
+          const baseMs = baseDateVal ? (parseSafeDate(baseDateVal)?.getTime() || Date.now()) : Date.now();
+          return new Date(baseMs + num * mult);
+        }
+        d = new Date(value);
+      } else if (typeof value === 'number') {
         d = new Date(value);
       }
       return d && !isNaN(d.getTime()) ? d : null;
@@ -198,12 +336,102 @@ export default function NgoDashboard() {
     setError('');
     let unsub = () => {};
     try {
-      unsub = onSnapshot(collection(db, 'donations'), (snapshot) => {
+      const colRef = collection(db, 'donations');
+      unsub = onSnapshot(colRef, (snapshot) => {
+        const currentNgoId = String(user?.uid || user?.id || user?._id || '');
+        const currentNgoName = getUserDisplayName ? getUserDisplayName(user) : (user?.displayName || user?.name || user?.fullName || 'NGO Partner');
+
         const all = snapshot.docs.map((doc) => ({ id: doc.id, _id: doc.id, ...doc.data() }));
         setDonations(all);
 
-        const currentNgoId = user?.uid || user?.id || user?._id;
-        const available = all.filter((d) => ['available', 'Pending', 'pending', 'Posted', 'AI Verified'].includes(d.status));
+        const nowMs = Date.now();
+        const docLogs = [];
+        const availableDocs = [];
+        const activeDocs = [];
+        const distributedDocs = [];
+        const filteredOutDocs = [];
+
+        all.forEach((d) => {
+          const docId = d.id || d._id;
+          const status = d.status;
+          const normStatus = String(status || '').toLowerCase();
+          const donorName = d.donorName || d.donor?.name || d.donor?.organization || 'N/A';
+          const assignedNgoId = d.assignedNgoId || '';
+          const claimedBy = d.claimedBy || '';
+          const isDeleted = !!d.deleted;
+          const expiry = d.expiryTime || '';
+          const parsedExp = parseSafeDate(expiry, d.createdAt);
+          const isExpired = parsedExp ? parsedExp.getTime() <= nowMs : false;
+          const createdAt = d.createdAt || '';
+          const pickupLocation = d.pickupAddress || '';
+          const quantity = d.quantity || '';
+
+          let filterReason = null;
+          if (isDeleted) {
+            filterReason = 'Field `deleted` is true';
+          } else if (isExpired) {
+            filterReason = `Expired (expiryTime "${expiry}" <= current time)`;
+          }
+
+          const isAvailableStatus = ['available', 'pending', 'posted', 'ai verified', 'unclaimed', 'created', 'new', 'unassigned'].includes(normStatus);
+          const isActiveStatus = ['claimed', 'accepted', 'ngo accepted', 'picked up', 'in transit', 'in_transit', 'assigned'].includes(normStatus);
+          const isDistributedStatus = ['completed', 'delivered', 'distributed', 'picked_up', 'picked up'].includes(normStatus);
+
+          const isMyNgo = String(assignedNgoId) === String(currentNgoId) ||
+            (typeof claimedBy === 'object' && String(claimedBy?._id || claimedBy?.id) === String(currentNgoId)) ||
+            String(claimedBy) === String(currentNgoId);
+
+          const ngoLat = user?.latitude ?? user?.location?.latitude;
+          const ngoLng = user?.longitude ?? user?.location?.longitude;
+          const isVisibleStage = isDonationVisibleToNgo(d, currentNgoId, ngoLat, ngoLng);
+
+          if (filterReason) {
+            filteredOutDocs.push({ id: docId, title: d.title, status, donorName, reason: filterReason });
+          } else if (isAvailableStatus) {
+            if (isVisibleStage) {
+              availableDocs.push({ id: docId, title: d.title, status, donorName });
+            } else {
+              filteredOutDocs.push({ id: docId, title: d.title, status, donorName, reason: `Outside NGO visibility stage "${d.visibilityStage || 'NEARBY'}"` });
+            }
+          } else if (isActiveStatus && isMyNgo) {
+            activeDocs.push({ id: docId, title: d.title, status, donorName });
+          } else if (isDistributedStatus && isMyNgo) {
+            distributedDocs.push({ id: docId, title: d.title, status, donorName });
+          } else if (isActiveStatus || isDistributedStatus) {
+            filteredOutDocs.push({ id: docId, title: d.title, status, donorName, reason: `Assigned to another NGO` });
+          } else {
+            filteredOutDocs.push({ id: docId, title: d.title, status, donorName, reason: `Unrecognized status "${status}"` });
+          }
+
+          docLogs.push({
+            'document ID': docId,
+            status,
+            'donor name': donorName,
+            assignedNgoId,
+            claimedBy,
+            deleted: isDeleted,
+            expiry,
+            createdAt,
+            pickupLocation,
+            quantity
+          });
+        });
+
+        console.log('[FIREBASE NGO DONATION DOCUMENTS]', docLogs);
+        console.log('[FIREBASE NGO SUMMARY LOG]', {
+          projectId: db?.app?.options?.projectId || 'food-share-ai-main',
+          collection: 'donations',
+          'current NGO/user ID': currentNgoId,
+          'current NGO name': currentNgoName,
+          'total documents received from Firestore': snapshot.docs.length,
+          'documents considered available': availableDocs.length,
+          'documents considered active': activeDocs.length,
+          'documents considered distributed': distributedDocs.length,
+          'documents filtered out': filteredOutDocs.length,
+          availableDocDetails: availableDocs,
+          filteredOutDetails: filteredOutDocs
+        });
+
         const myNgoDonations = all.filter(d => {
           const ngoId = d.assignedNgoId || d.claimedBy;
           return String(ngoId) === String(currentNgoId) ||
@@ -215,9 +443,15 @@ export default function NgoDashboard() {
             const match = String(d.quantity || '').match(/(\d+(\.\d+)?)/);
             return acc + (match ? parseFloat(match[0]) : 0);
           }, 0),
-          active: myNgoDonations.filter((d) => ['claimed', 'Accepted', 'NGO Accepted', 'Picked Up', 'In Transit'].includes(d.status)).length,
-          completed: myNgoDonations.filter((d) => ['completed', 'Completed', 'Delivered'].includes(d.status)).length,
-          nearby: available.length,
+          active: myNgoDonations.filter((d) => {
+            const st = String(d.status || '').toLowerCase();
+            return ['claimed', 'accepted', 'ngo accepted', 'picked up', 'in transit', 'in_transit', 'assigned'].includes(st);
+          }).length,
+          completed: myNgoDonations.filter((d) => {
+            const st = String(d.status || '').toLowerCase();
+            return ['completed', 'delivered', 'distributed', 'picked_up', 'picked up'].includes(st);
+          }).length,
+          nearby: availableDocs.length,
         });
 
         setSelectedActiveMission(prev => {
@@ -228,7 +462,11 @@ export default function NgoDashboard() {
 
         setLoading(false);
       }, (err) => {
-        console.error('Error listening to donations:', err);
+        console.error('[FIREBASE NGO LISTENER ERROR]', {
+          projectId: db?.app?.options?.projectId || 'food-share-ai-main',
+          collection: 'donations',
+          error: err
+        });
         setError('Unable to load listings. Database or backend connection issue.');
         setLoading(false);
       });
@@ -238,10 +476,27 @@ export default function NgoDashboard() {
       setLoading(false);
     }
     return () => unsub();
-  }, []);
+  }, [user]);
 
   const claimMission = async (id) => {
     try {
+      const currentNgoId = user?.uid || user?.id || user?._id || '';
+      const currentNgoName = getUserDisplayName ? getUserDisplayName(user) : (user?.displayName || user?.name || 'NGO Partner');
+      const nowIso = new Date().toISOString();
+
+      try {
+        const docRef = doc(db, 'donations', id);
+        await updateDoc(docRef, {
+          status: 'Accepted',
+          assignedNgoId: currentNgoId,
+          assignedNgoName: currentNgoName,
+          acceptedAt: nowIso,
+          updatedAt: nowIso
+        });
+      } catch (fsErr) {
+        console.warn('Firestore claim update warning:', fsErr);
+      }
+
       const res = await api.put(`/donations/${id}/claim`);
       addToast('Mission successfully accepted! View logistics details below.', 'success');
       if (res.data?.donation) {
@@ -254,6 +509,22 @@ export default function NgoDashboard() {
 
   const rejectMission = async (id) => {
     try {
+      const nowIso = new Date().toISOString();
+      try {
+        const docRef = doc(db, 'donations', id);
+        await updateDoc(docRef, {
+          status: 'Pending',
+          assignedNgoId: '',
+          assignedNgoName: '',
+          claimedBy: null,
+          acceptedAt: null,
+          rejectedAt: nowIso,
+          updatedAt: nowIso
+        });
+      } catch (fsErr) {
+        console.warn('Firestore reject update warning:', fsErr);
+      }
+
       await api.put(`/donations/${id}/reject`).catch(() => api.put(`/donations/${id}/status`, { status: 'Pending' }));
       addToast('Donation rejected and released back to available food feed.', 'info');
       setSelectedActiveMission(prev => (prev?._id === id || prev?.id === id ? null : prev));
@@ -264,6 +535,23 @@ export default function NgoDashboard() {
 
   const updateMissionStatus = async (id, newStatus) => {
     try {
+      const nowIso = new Date().toISOString();
+      const sLower = String(newStatus || '').toLowerCase();
+      try {
+        const docRef = doc(db, 'donations', id);
+        const updates = { status: newStatus, updatedAt: nowIso };
+        if (sLower === 'accepted' || sLower === 'ngo accepted') updates.acceptedAt = nowIso;
+        if (sLower === 'picked up' || sLower === 'picked_up') updates.pickedUpAt = nowIso;
+        if (sLower === 'in transit' || sLower === 'in_transit') updates.inTransitAt = nowIso;
+        if (sLower === 'completed' || sLower === 'delivered' || sLower === 'distributed') {
+          updates.deliveredAt = nowIso;
+          updates.completedAt = nowIso;
+        }
+        await updateDoc(docRef, updates);
+      } catch (fsErr) {
+        console.warn('Firestore status update warning:', fsErr);
+      }
+
       await api.put(`/donations/${id}/status`, { status: newStatus });
       addToast(`Mission status updated to "${newStatus}"`, 'success');
     } catch (err) {
@@ -272,9 +560,17 @@ export default function NgoDashboard() {
   };
 
   // Available food listings
-  const availableMissions = donations.filter(d =>
-    ['available', 'Pending', 'pending', 'Posted', 'AI Verified'].includes(d.status)
-  );
+  const availableMissions = donations.filter(d => {
+    if (d.deleted) return false;
+    const status = String(d.status || '').toLowerCase();
+    const isAvailableStatus = ['available', 'pending', 'posted', 'ai verified', 'unclaimed', 'created', 'new', 'unassigned'].includes(status);
+    if (!isAvailableStatus) return false;
+    if (d.expiryTime) {
+      const exp = parseSafeDate(d.expiryTime, d.createdAt);
+      if (exp && exp.getTime() <= Date.now()) return false;
+    }
+    return true;
+  });
 
   const filteredMissions = availableMissions.filter(d => {
     if (!searchTerm.trim()) return true;
@@ -283,18 +579,34 @@ export default function NgoDashboard() {
       (d.title && d.title.toLowerCase().includes(term)) ||
       (d.description && d.description.toLowerCase().includes(term)) ||
       (d.pickupAddress && d.pickupAddress.toLowerCase().includes(term)) ||
-      (d.foodType && d.foodType.toLowerCase().includes(term))
+      (d.foodType && d.foodType.toLowerCase().includes(term)) ||
+      (d.donorName && d.donorName.toLowerCase().includes(term))
     );
   });
 
-  // Claimed active missions — safely compare ObjectId string or populated object
-  const currentUserId = user?.uid || user?.id || user?._id;
-  const myClaimedMissions = donations.filter(d => {
+  const currentUserId = String(user?.uid || user?.id || user?._id || '');
+  const currentNgoName = getUserDisplayName ? getUserDisplayName(user) : (user?.displayName || user?.name || user?.fullName || 'NGO Partner');
+
+  // Active Claimed Missions — currently in logistics transit/pickup
+  const myActiveMissions = donations.filter(d => {
+    if (d.deleted) return false;
     const ngoId = d.assignedNgoId || d.claimedBy;
     const isAssigned = String(ngoId) === String(currentUserId) ||
       (typeof ngoId === 'object' && String(ngoId?._id || ngoId?.id) === String(currentUserId));
-    const isClaimedStatus = ['claimed', 'Accepted', 'NGO Accepted', 'Picked Up', 'In Transit', 'Delivered', 'completed', 'Completed'].includes(d.status);
-    return isAssigned && isClaimedStatus;
+    const st = String(d.status || '').toLowerCase();
+    const isActiveStatus = ['claimed', 'accepted', 'ngo accepted', 'picked up', 'in transit', 'in_transit'].includes(st);
+    return isAssigned && isActiveStatus;
+  });
+
+  // Distributed Food — completed/delivered/distributed donations
+  const myDistributedFood = donations.filter(d => {
+    if (d.deleted) return false;
+    const ngoId = d.assignedNgoId || d.claimedBy;
+    const isAssigned = String(ngoId) === String(currentUserId) ||
+      (typeof ngoId === 'object' && String(ngoId?._id || ngoId?.id) === String(currentUserId));
+    const st = String(d.status || '').toLowerCase();
+    const isDistributedStatus = ['completed', 'delivered', 'distributed', 'picked_up', 'picked up'].includes(st);
+    return isAssigned && isDistributedStatus;
   });
 
   const getCurrentStep = (mission) => {
@@ -326,11 +638,18 @@ export default function NgoDashboard() {
     return images[String(foodType).toLowerCase().trim()] || 'https://images.unsplash.com/photo-1498837167922-ddd27525d352?auto=format&fit=crop&w=600&q=80';
   };
 
-  const formatTime = (dateVal) => {
+  const formatIstTime = (dateVal) => {
     const date = parseSafeDate(dateVal);
     if (!date) return '--';
-    return date.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
+    return date.toLocaleTimeString('en-US', {
+      timeZone: 'Asia/Kolkata',
+      hour: '2-digit',
+      minute: '2-digit',
+      hour12: true
+    });
   };
+
+  const formatTime = (dateVal) => formatIstTime(dateVal);
 
   // Premium skeleton loader
   if (loading && donations.length === 0) {
@@ -413,43 +732,136 @@ export default function NgoDashboard() {
             </span>
             
             <div className="w-full h-[400px] rounded-2xl overflow-hidden border border-slate-100 relative z-10">
-              <MapContainer 
-                center={[17.3850, 78.4867]} 
-                zoom={12} 
-                style={{ width: '100%', height: '100%' }}
-              >
-                <TileLayer
-                  attribution='&copy; <a href="https://www.openstreetmap.org/copyright">OpenStreetMap</a> contributors'
-                  url="https://{s}.tile.openstreetmap.org/{z}/{x}/{y}.png"
-                />
-                
-                {availableMissions.filter(d => d.latitude).map(d => {
-                  const urgent = isUrgent(d.expiryTime);
-                  return (
-                    <Marker 
-                      key={d._id} 
-                      position={[d.latitude, d.longitude]} 
-                      icon={urgent ? redMarkerIcon : greenMarkerIcon}
-                    >
-                      <Popup>
-                        <div className="text-xs p-1 flex flex-col gap-1">
-                          <span className={`text-[9px] font-bold uppercase tracking-wider px-1.5 py-0.5 rounded ${urgent ? 'bg-red-100 text-red-700' : 'bg-emerald-100 text-emerald-700'}`}>
-                            {urgent ? 'Urgent' : 'Available'}
-                          </span>
-                          <h4 className="font-bold text-slate-800 mt-1">{d.title}</h4>
-                          <span className="text-slate-500">{d.quantity}</span>
-                          <button 
-                            onClick={() => claimMission(d._id)}
-                            className="mt-2 bg-[#0F172A] text-white text-[10px] font-bold py-1.5 px-3 rounded-lg hover:bg-slate-800 transition"
-                          >
-                            Claim Mission
-                          </button>
-                        </div>
-                      </Popup>
-                    </Marker>
-                  );
-                })}
-              </MapContainer>
+              {/* Live Mission Map Container */}
+              {(() => {
+                const availableWithCoords = availableMissions.map(d => ({
+                  donation: d,
+                  coords: getDonationCoords(d)
+                })).filter(item => item.coords !== null);
+
+                const activeWithCoords = myActiveMissions.map(d => ({
+                  donation: d,
+                  coords: getDonationCoords(d)
+                })).filter(item => item.coords !== null);
+
+                const completedWithCoords = myDistributedFood.map(d => ({
+                  donation: d,
+                  coords: getDonationCoords(d)
+                })).filter(item => item.coords !== null);
+
+                const allAvailableCoords = availableWithCoords.map(item => item.coords);
+                const initialCenter = allAvailableCoords.length > 0 ? allAvailableCoords[0] : [17.3850, 78.4867];
+
+                return (
+                  <MapContainer 
+                    center={initialCenter} 
+                    zoom={13} 
+                    style={{ width: '100%', height: '100%' }}
+                  >
+                    <AutoFitBounds markers={allAvailableCoords} />
+                    <TileLayer
+                      attribution='&copy; <a href="https://www.openstreetmap.org/copyright">OpenStreetMap</a> contributors'
+                      url="https://{s}.tile.openstreetmap.org/{z}/{x}/{y}.png"
+                    />
+
+                    {/* Available Donations Markers */}
+                    {availableWithCoords.map(({ donation: d, coords }) => {
+                      const urgent = isUrgent(d.expiryTime);
+                      const meals = getMealsCount(d.quantity);
+                      const donorDisplayName = d.donorName || d.donor?.name || 'Local Food Partner';
+                      const displayTitle = d.title && d.title !== 'undefined' 
+                        ? d.title 
+                        : (d.foodType ? `${d.foodType.toUpperCase()} Food Listing` : `Surplus Food from ${donorDisplayName}`);
+
+                      return (
+                        <Marker 
+                          key={d._id || d.id} 
+                          position={coords} 
+                          icon={urgent ? redMarkerIcon : greenMarkerIcon}
+                        >
+                          <Popup>
+                            <div className="text-xs p-1 flex flex-col gap-1.5 min-w-[190px]">
+                              <div className="flex items-center justify-between gap-2">
+                                <span className={`text-[9px] font-bold uppercase tracking-wider px-2 py-0.5 rounded ${
+                                  urgent ? 'bg-red-100 text-red-700' : 'bg-emerald-100 text-emerald-700'
+                                }`}>
+                                  {urgent ? 'Urgent' : 'Available'}
+                                </span>
+                                <span className="text-[10px] font-mono text-slate-400">{coords[0].toFixed(3)}, {coords[1].toFixed(3)}</span>
+                              </div>
+                              
+                              <h4 className="font-extrabold text-slate-900 text-sm leading-tight mt-0.5">{displayTitle}</h4>
+                              
+                              <div className="flex flex-col gap-0.5 text-slate-600 text-[11px] font-medium border-t border-b border-slate-100 py-1.5 my-0.5">
+                                <div><strong className="text-slate-700">Quantity:</strong> {d.quantity ? `${d.quantity} (${meals > 0 ? meals : '1+'} meals)` : `${meals} meals`}</div>
+                                <div><strong className="text-slate-700">Donor:</strong> {donorDisplayName}</div>
+                                <div><strong className="text-slate-700">Location:</strong> {d.pickupAddress || 'Location specified'}</div>
+                                <div><strong className="text-slate-700">Remaining:</strong> {getTimeRemaining(d.expiryTime)}</div>
+                              </div>
+
+                              <button 
+                                onClick={() => claimMission(d._id || d.id)}
+                                className="mt-0.5 bg-[#059669] hover:bg-[#047857] text-white text-xs font-bold py-2 px-3 rounded-xl transition shadow-xs w-full cursor-pointer flex items-center justify-center gap-1"
+                              >
+                                <CheckCircle2 size={13} /> Accept Donation
+                              </button>
+                            </div>
+                          </Popup>
+                        </Marker>
+                      );
+                    })}
+
+                    {/* Claimed/Active Missions Markers */}
+                    {activeWithCoords.map(({ donation: d, coords }) => (
+                      <Marker 
+                        key={d._id || d.id} 
+                        position={coords} 
+                        icon={orangeMarkerIcon}
+                      >
+                        <Popup>
+                          <div className="text-xs p-1 flex flex-col gap-1 min-w-[160px]">
+                            <span className="text-[9px] font-bold uppercase tracking-wider px-1.5 py-0.5 rounded bg-orange-100 text-orange-700 w-max">
+                              Claimed / Active
+                            </span>
+                            <h4 className="font-bold text-slate-900 mt-1">{d.title}</h4>
+                            <span className="text-slate-600 text-[11px]">{d.quantity} &bull; {d.pickupAddress || 'Location specified'}</span>
+                          </div>
+                        </Popup>
+                      </Marker>
+                    ))}
+
+                    {/* Distributed/Completed Donations Markers */}
+                    {completedWithCoords.map(({ donation: d, coords }) => (
+                      <Marker 
+                        key={d._id || d.id} 
+                        position={coords} 
+                        icon={blueMarkerIcon}
+                      >
+                        <Popup>
+                          <div className="text-xs p-1 flex flex-col gap-1 min-w-[160px]">
+                            <span className="text-[9px] font-bold uppercase tracking-wider px-1.5 py-0.5 rounded bg-blue-100 text-blue-700 w-max">
+                              Completed / Delivered
+                            </span>
+                            <h4 className="font-bold text-slate-900 mt-1">{d.title}</h4>
+                            <span className="text-slate-600 text-[11px]">{d.quantity} &bull; {d.pickupAddress || 'Location specified'}</span>
+                          </div>
+                        </Popup>
+                      </Marker>
+                    ))}
+                  </MapContainer>
+                );
+              })()}
+
+              {/* No Available Food Overlay Banner */}
+              {availableMissions.map(d => getDonationCoords(d)).filter(Boolean).length === 0 && (
+                <div className="absolute inset-0 z-[400] bg-slate-900/30 backdrop-blur-[1px] flex flex-col items-center justify-center p-4 text-center pointer-events-none">
+                  <div className="bg-white/95 text-slate-800 p-4 rounded-2xl shadow-xl flex flex-col items-center gap-2 max-w-xs border border-slate-100 pointer-events-auto">
+                    <MapPin size={24} className="text-[#059669]" />
+                    <p className="font-extrabold text-sm text-slate-900">No available food donations nearby.</p>
+                    <p className="text-xs text-slate-500 font-medium">New surplus food postings from local donors will appear on this map automatically in real-time.</p>
+                  </div>
+                </div>
+              )}
 
               {/* Legend overlay */}
               <div className="absolute bottom-4 left-4 z-[400] bg-white/90 backdrop-blur border border-slate-100 p-2.5 rounded-xl text-[10px] font-extrabold flex gap-3 shadow-md">
@@ -490,24 +902,57 @@ export default function NgoDashboard() {
                   availableMissions.map(d => {
                     const urgent = isUrgent(d.expiryTime);
                     const meals = getMealsCount(d.quantity);
+                    const donorDisplayName = d.donorName || d.donor?.name || 'Local Food Partner';
+                    const displayTitle = d.title && d.title !== 'undefined' 
+                      ? d.title 
+                      : (d.foodType ? `${d.foodType.toUpperCase()} Food Listing` : `Surplus Food from ${donorDisplayName}`);
                     return (
                       <div key={d._id} className="bg-slate-50 border border-slate-100 rounded-2xl p-4 flex flex-col gap-3 relative hover:shadow-sm transition">
                         
                         {/* Top row */}
                         <div className="flex items-start justify-between gap-4">
                           <div className="flex items-center gap-3">
-                            <div className={`w-10 h-10 rounded-xl flex items-center justify-center ${urgent ? 'bg-red-50 text-red-600' : 'bg-blue-50 text-blue-600'}`}>
-                              <Utensils size={18} />
-                            </div>
+                            {d.imageUrl ? (
+                              <div className="w-10 h-10 rounded-xl overflow-hidden border border-slate-200 flex-shrink-0 bg-slate-100 shadow-2xs">
+                                <img src={d.imageUrl} alt={displayTitle} className="w-full h-full object-cover" />
+                              </div>
+                            ) : (
+                              <div className={`w-10 h-10 rounded-xl flex items-center justify-center ${urgent ? 'bg-red-50 text-red-600' : 'bg-blue-50 text-blue-600'}`}>
+                                <Utensils size={18} />
+                              </div>
+                            )}
                             <div>
-                              <h4 className="font-bold text-slate-900 text-sm">{d.title}</h4>
-                              <span className="text-[10px] text-slate-400 font-bold block">Local Food Partner</span>
+                              <h4 className="font-bold text-slate-900 text-sm">{displayTitle}</h4>
+                              <span className="text-[10px] text-slate-500 font-bold block">{donorDisplayName}</span>
                             </div>
                           </div>
 
-                          <div className="flex items-center gap-2">
+                          <div className="flex items-center gap-2 flex-wrap justify-end">
+                            {(() => {
+                              const rStage = (d.routingStage || (d.visibilityStage === 'NEARBY' ? 'EXCLUSIVE' : 'OPEN')).toUpperCase();
+                              const ngoLat = user?.latitude ?? user?.location?.latitude;
+                              const ngoLng = user?.longitude ?? user?.location?.longitude;
+                              const dist = (ngoLat && ngoLng && d.latitude && d.longitude)
+                                ? calculateDistanceKm(ngoLat, ngoLng, d.latitude, d.longitude)
+                                : null;
+                              const distStr = dist !== null && isFinite(dist) ? `${dist.toFixed(1)} km` : '';
+                              const score = d.matchScore || 94;
+
+                              if (rStage === 'EXCLUSIVE') {
+                                return (
+                                  <span className="text-[9px] bg-emerald-100 text-emerald-800 border border-emerald-300 font-black px-2 py-0.5 rounded-md uppercase flex items-center gap-1 shadow-xs">
+                                    <Sparkles size={10} /> 🎯 Priority Opportunity ({score}% Match {distStr && `• ${distStr}`})
+                                  </span>
+                                );
+                              }
+                              return (
+                                <span className="text-[9px] bg-blue-100 text-blue-800 border border-blue-300 font-black px-2 py-0.5 rounded-md uppercase flex items-center gap-1">
+                                  <ShieldCheck size={10} /> 🌐 Open to All NGOs
+                                </span>
+                              );
+                            })()}
                             <span className="text-[10px] text-slate-500 font-bold flex items-center gap-1">
-                              <MapPin size={10} className="text-slate-400" /> {d.pickupAddress || 'Jubilee Hills'}
+                              <MapPin size={10} className="text-slate-400" /> {d.pickupAddress || 'Location specified'}
                             </span>
                             <span className="text-[10px] text-slate-500 font-bold flex items-center gap-1">
                               <Clock size={10} className="text-slate-400" /> {getTimeRemaining(d.expiryTime)}
@@ -520,11 +965,17 @@ export default function NgoDashboard() {
                           </div>
                         </div>
 
+                        {d.description && (
+                          <p className="text-xs text-slate-600 font-medium line-clamp-2 px-1">
+                            {d.description}
+                          </p>
+                        )}
+
                         {/* Bottom Row */}
                         <div className="flex items-center justify-between border-t border-slate-100/50 pt-2.5 mt-1">
                           <div>
                             <span className="text-[9px] font-bold text-slate-400 uppercase block">Quantity</span>
-                            <span className="text-xs font-black text-emerald-600">{meals} Meals</span>
+                            <span className="text-xs font-black text-emerald-600">{d.quantity ? `${d.quantity} (${meals > 0 ? meals : '1+'} Meals)` : `${meals} Meals`}</span>
                           </div>
                           <div className="flex items-center gap-2">
                             <button 
@@ -550,40 +1001,128 @@ export default function NgoDashboard() {
               </div>
             </div>
 
-            {/* My Claimed Missions List */}
+            {/* My Missions & Distributed Food Tabs */}
             <div className="bg-white border border-slate-100 rounded-[32px] p-6 shadow-sm flex flex-col gap-4">
-              <h3 className="font-extrabold text-slate-900 text-base">My Claimed Missions</h3>
+              <div className="flex flex-col sm:flex-row sm:items-center justify-between border-b border-slate-100 pb-3 gap-2">
+                <h3 className="font-extrabold text-slate-900 text-base">NGO Missions</h3>
+                <div className="flex items-center gap-1.5">
+                  <button
+                    onClick={() => setNgoTab('active')}
+                    className={`text-xs font-black px-3 py-1.5 rounded-xl transition ${
+                      ngoTab === 'active'
+                        ? 'bg-[#059669] text-white shadow-xs'
+                        : 'bg-slate-100 text-slate-600 hover:bg-slate-200'
+                    }`}
+                  >
+                    Active ({myActiveMissions.length})
+                  </button>
+                  <button
+                    onClick={() => setNgoTab('distributed')}
+                    className={`text-xs font-black px-3 py-1.5 rounded-xl transition ${
+                      ngoTab === 'distributed'
+                        ? 'bg-[#059669] text-white shadow-xs'
+                        : 'bg-slate-100 text-slate-600 hover:bg-slate-200'
+                    }`}
+                  >
+                    Distributed Food ({myDistributedFood.length})
+                  </button>
+                </div>
+              </div>
               
               <div className="flex flex-col gap-3">
-                {myClaimedMissions.length === 0 ? (
-                  <div className="text-center py-8 flex flex-col items-center gap-3">
-                    <div className="w-14 h-14 bg-slate-50 rounded-2xl border border-slate-100 flex items-center justify-center">
-                      <Compass size={24} className="text-slate-300" />
-                    </div>
-                    <div>
-                      <p className="text-sm font-bold text-slate-600">No active missions yet.</p>
-                      <p className="text-xs text-slate-400 mt-0.5">Claim a donation from the Live City Feed above to get started.</p>
-                    </div>
-                  </div>
-                ) : (
-                  myClaimedMissions.map(m => (
-                    <button 
-                      key={m._id}
-                      onClick={() => setSelectedActiveMission(m)}
-                      className="w-full text-left bg-slate-50 border border-slate-100 rounded-2xl p-4 flex items-center justify-between hover:bg-slate-100/50 transition group"
-                    >
-                      <div className="flex items-center gap-3">
-                        <div className="w-9 h-9 rounded-xl bg-emerald-50 text-[#059669] flex items-center justify-center">
-                          <Compass size={16} />
-                        </div>
-                        <div>
-                          <h4 className="font-bold text-slate-800 text-sm">{m.title}</h4>
-                          <span className="text-xs text-slate-400 font-semibold">{getMealsCount(m.quantity)} meals &bull; {m.pickupAddress || 'Banjara Hills'}</span>
-                        </div>
+                {ngoTab === 'active' ? (
+                  myActiveMissions.length === 0 ? (
+                    <div className="text-center py-8 flex flex-col items-center gap-3">
+                      <div className="w-14 h-14 bg-slate-50 rounded-2xl border border-slate-100 flex items-center justify-center">
+                        <Compass size={24} className="text-slate-300" />
                       </div>
-                      <ChevronRight className="text-slate-400 group-hover:translate-x-1 transition-transform" size={16} />
-                    </button>
-                  ))
+                      <div>
+                        <p className="text-sm font-bold text-slate-600">No active missions yet.</p>
+                        <p className="text-xs text-slate-400 mt-0.5">Claim a donation from the Live City Feed above to get started.</p>
+                      </div>
+                    </div>
+                  ) : (
+                    myActiveMissions.map(m => (
+                      <button 
+                        key={m._id}
+                        onClick={() => setSelectedActiveMission(m)}
+                        className="w-full text-left bg-slate-50 border border-slate-100 rounded-2xl p-4 flex items-center justify-between hover:bg-slate-100/50 transition group"
+                      >
+                        <div className="flex items-center gap-3">
+                          <div className="w-9 h-9 rounded-xl bg-emerald-50 text-[#059669] flex items-center justify-center">
+                            <Compass size={16} />
+                          </div>
+                          <div>
+                            <h4 className="font-bold text-slate-800 text-sm">{m.title}</h4>
+                            <span className="text-xs text-slate-400 font-semibold">{getMealsCount(m.quantity)} meals &bull; {m.pickupAddress || 'Location specified'}</span>
+                          </div>
+                        </div>
+                        <ChevronRight className="text-slate-400 group-hover:translate-x-1 transition-transform" size={16} />
+                      </button>
+                    ))
+                  )
+                ) : (
+                  myDistributedFood.length === 0 ? (
+                    <div className="text-center py-8 flex flex-col items-center gap-3">
+                      <div className="w-14 h-14 bg-slate-50 rounded-2xl border border-slate-100 flex items-center justify-center">
+                        <CheckCircle2 size={24} className="text-slate-300" />
+                      </div>
+                      <div>
+                        <p className="text-sm font-bold text-slate-600">No distributed food records found yet.</p>
+                        <p className="text-xs text-slate-400 mt-0.5">Completed and delivered food missions for your NGO will appear here in real-time.</p>
+                      </div>
+                    </div>
+                  ) : (
+                    myDistributedFood.map(m => {
+                      const donorName = m.donorName || m.donor?.name || 'Local Food Partner';
+                      const ngoName = m.assignedNgoName || m.claimedBy?.name || currentNgoName;
+                      const distDate = parseSafeDate(m.completedAt || m.deliveredAt || m.updatedAt || m.createdAt);
+                      const formattedDate = distDate ? distDate.toLocaleDateString([], { month: 'short', day: 'numeric', hour: '2-digit', minute: '2-digit' }) : '--';
+
+                      return (
+                        <div 
+                          key={m._id}
+                          onClick={() => setSelectedActiveMission(m)}
+                          className="bg-slate-50 border border-slate-100 rounded-2xl p-4 flex flex-col gap-2.5 hover:shadow-xs cursor-pointer transition"
+                        >
+                          <div className="flex items-start justify-between gap-3">
+                            <div className="flex items-center gap-3">
+                              <div className="w-9 h-9 rounded-xl bg-emerald-100 text-[#059669] flex items-center justify-center flex-shrink-0">
+                                <CheckCircle2 size={18} />
+                              </div>
+                              <div>
+                                <h4 className="font-bold text-slate-900 text-sm">{m.title}</h4>
+                                <span className="text-[10px] text-slate-500 font-semibold block">
+                                  Donor: <strong className="text-slate-700">{donorName}</strong> &bull; NGO: <strong className="text-emerald-700">{ngoName}</strong>
+                                </span>
+                              </div>
+                            </div>
+                            <span className="text-[9px] bg-emerald-100 text-emerald-800 font-extrabold px-2 py-0.5 rounded-md uppercase tracking-wider">
+                              {m.status || 'Distributed'}
+                            </span>
+                          </div>
+
+                          {m.description && (
+                            <p className="text-xs text-slate-600 font-medium line-clamp-2 px-1">
+                              {m.description}
+                            </p>
+                          )}
+
+                          <div className="flex items-center justify-between border-t border-slate-100/60 pt-2 text-[10px] text-slate-500 font-semibold">
+                            <span className="flex items-center gap-1">
+                              <Utensils size={10} className="text-emerald-600" /> {m.quantity ? `${m.quantity} (${getMealsCount(m.quantity)} Servings)` : `${getMealsCount(m.quantity)} Meals`}
+                            </span>
+                            <span className="flex items-center gap-1">
+                              <MapPin size={10} className="text-slate-400" /> {m.pickupAddress || 'Location specified'}
+                            </span>
+                            <span className="flex items-center gap-1 text-slate-400">
+                              <Clock size={10} /> {formattedDate}
+                            </span>
+                          </div>
+                        </div>
+                      );
+                    })
+                  )
                 )}
               </div>
             </div>
@@ -790,22 +1329,36 @@ export default function NgoDashboard() {
               <CheckCircle2 size={14} className="text-[#059669]" /> Activity Logistics Log
             </span>
             <div className="flex flex-col gap-4 ml-2.5 relative border-l border-slate-100 pl-4 py-2">
-              {[
-                { time: '10:30 AM', title: 'Donation Posted', desc: 'Donor published surplus food items', active: true },
-                { time: '10:35 AM', title: 'NGO Accepted', desc: 'Redistribution mission accepted by NGO', active: currentStepIndex >= 2 },
-                { time: '11:12 AM', title: 'Food Picked Up', desc: 'Surplus food items collected from donor', active: currentStepIndex >= 3 },
-                { time: '11:22 AM', title: 'In Transit', desc: 'Food items in transit to recipient destination', active: currentStepIndex >= 4 },
-                { time: '11:35 AM', title: 'Delivered', desc: 'Safe food distribution successfully completed', active: currentStepIndex >= 5 }
-              ].map((log, idx) => (
-                <div key={idx} className="relative flex flex-col gap-0.5">
-                  <span className={`absolute -left-[22.5px] top-1 w-3 h-3 rounded-full border-2 ${
-                    log.active ? 'bg-emerald-500 border-emerald-500 shadow-[0_0_4px_#10B981]' : 'bg-white border-slate-200'
-                  }`}></span>
-                  <span className="text-[10px] text-slate-400 font-extrabold">{log.time}</span>
-                  <h5 className={`text-xs font-extrabold ${log.active ? 'text-slate-800' : 'text-slate-400'}`}>{log.title}</h5>
-                  <p className="text-[10px] text-slate-400 font-semibold">{log.desc}</p>
-                </div>
-              ))}
+              {(() => {
+                const stepIdx = currentStepIndex;
+                const m = selectedActiveMission || {};
+
+                // Use actual timestamps from Firestore document
+                const postedTime = m.createdAt ? formatIstTime(m.createdAt) : '--';
+                const acceptedTime = stepIdx >= 2 && m.acceptedAt ? formatIstTime(m.acceptedAt) : '--';
+                const pickedUpTime = stepIdx >= 3 && m.pickedUpAt ? formatIstTime(m.pickedUpAt) : '--';
+                const inTransitTime = stepIdx >= 4 && (m.inTransitAt || m.pickedUpAt) ? formatIstTime(m.inTransitAt || m.pickedUpAt) : '--';
+                const deliveredTime = stepIdx >= 5 && (m.deliveredAt || m.completedAt) ? formatIstTime(m.deliveredAt || m.completedAt) : '--';
+
+                const timelineLogs = [
+                  { time: postedTime, title: 'Donation Posted', desc: 'Donor published surplus food items', active: true },
+                  { time: acceptedTime, title: 'NGO Accepted', desc: 'Redistribution mission accepted by NGO', active: stepIdx >= 2 },
+                  { time: pickedUpTime, title: 'Food Picked Up', desc: 'Surplus food items collected from donor', active: stepIdx >= 3 },
+                  { time: inTransitTime, title: 'In Transit', desc: 'Food items in transit to recipient destination', active: stepIdx >= 4 },
+                  { time: deliveredTime, title: 'Delivered', desc: 'Safe food distribution successfully completed', active: stepIdx >= 5 }
+                ];
+
+                return timelineLogs.map((log, idx) => (
+                  <div key={idx} className="relative flex flex-col gap-0.5">
+                    <span className={`absolute -left-[22.5px] top-1 w-3 h-3 rounded-full border-2 ${
+                      log.active ? 'bg-emerald-500 border-emerald-500 shadow-[0_0_4px_#10B981]' : 'bg-white border-slate-200'
+                    }`}></span>
+                    <span className="text-[10px] text-slate-400 font-extrabold font-mono">{log.time}</span>
+                    <h5 className={`text-xs font-extrabold ${log.active ? 'text-slate-800' : 'text-slate-400'}`}>{log.title}</h5>
+                    <p className="text-[10px] text-slate-400 font-semibold">{log.desc}</p>
+                  </div>
+                ));
+              })()}
             </div>
           </div>
 

@@ -8,9 +8,10 @@ import {
   sendPasswordResetEmail 
 } from 'firebase/auth';
 import { 
-  collection, doc, getDoc, getDocs, setDoc, addDoc, updateDoc, deleteDoc
+  collection, doc, getDoc, getDocs, setDoc, addDoc, updateDoc, deleteDoc, runTransaction
 } from 'firebase/firestore';
-import { ref, uploadBytes, getDownloadURL } from 'firebase/storage';
+import { initializeExclusiveRouting, isDonationVisibleToNgo, ROUTING_CONFIG, toFirestoreTimestamp, parseSafeDate } from './routingConfig';
+import { compressImage } from './imageCompressor';
 
 /**
  * Robust API wrapper mimicking Axios interface.
@@ -112,9 +113,16 @@ const api = {
               return dId && String(dId) === String(currentUser.uid);
             });
           } else if (role === 'charity' || role === 'ngo') {
+            const ngoLat = userData.latitude ?? userData.location?.latitude;
+            const ngoLng = userData.longitude ?? userData.location?.longitude;
             userDocs = docs.filter(d => {
-              const ngoId = d.assignedNgoId || d.claimedBy?._id || d.claimedBy?.id || d.claimedBy;
-              return ngoId && String(ngoId) === String(currentUser.uid);
+              const st = String(d.status || '').toLowerCase();
+              const isPending = ['available', 'pending', 'posted', 'ai verified', 'unclaimed', 'created', 'new', 'unassigned'].includes(st);
+              if (!isPending) {
+                const ngoId = d.assignedNgoId || d.claimedBy?._id || d.claimedBy?.id || d.claimedBy;
+                return ngoId && String(ngoId) === String(currentUser.uid);
+              }
+              return isDonationVisibleToNgo(d, currentUser.uid, ngoLat, ngoLng);
             });
           }
         } catch (e) {
@@ -129,7 +137,7 @@ const api = {
           donations: Math.max(0, Math.floor(userDocs.length / 7) + (idx % 2)),
           meals: (Math.max(0, Math.floor(userDocs.length / 7) + (idx % 2))) * 10
         }));
-        const totalSuccessful = userDocs.filter(d => ['claimed', 'completed', 'Accepted', 'Completed'].includes(d.status)).length;
+        const totalSuccessful = userDocs.filter(d => ['claimed', 'completed', 'Accepted', 'Completed', 'Delivered'].includes(d.status)).length;
         const efficiency = userDocs.length > 0 ? Math.round((totalSuccessful / userDocs.length) * 100) : 0;
         return {
           data: {
@@ -144,22 +152,70 @@ const api = {
 
       if (segments[1] === 'stats') {
         const totalDonations = userDocs.length;
-        const totalMeals = userDocs.reduce((acc, d) => {
+        const totalMealsSaved = userDocs.reduce((acc, d) => {
           const match = String(d.quantity || '').match(/(\d+(\.\d+)?)/);
           return acc + (match ? parseFloat(match[0]) : 0);
         }, 0);
+        const claimedCount = userDocs.filter(d => ['claimed', 'completed', 'Accepted', 'Completed', 'Delivered'].includes(d.status)).length;
         const activeMissions = userDocs.filter(d => ['available', 'claimed', 'Pending', 'pending', 'Accepted'].includes(d.status)).length;
-        const wastePreventedKg = parseFloat((totalMeals * 0.4).toFixed(1));
-        const co2PreventedKg = parseFloat((wastePreventedKg * 2.8).toFixed(1));
-        const ngosHelped = new Set(userDocs.filter(d => d.claimedBy || d.assignedNgoId).map(d => typeof d.claimedBy === 'object' ? (d.claimedBy?.name || d.claimedBy?.organization || d.claimedBy?._id) : (d.claimedBy || d.assignedNgoId))).size;
+        const redistributionRate = totalDonations > 0 ? Math.round((claimedCount / totalDonations) * 100) : 0;
+        const wastePreventedKg = parseFloat((totalMealsSaved * 0.4).toFixed(1));
+        const co2Offset = parseFloat((wastePreventedKg * 2.8).toFixed(1));
+        const treesPlanted = co2Offset > 0 ? Math.round(co2Offset / 22) : 0;
+        const carMilesSaved = co2Offset > 0 ? Math.round(co2Offset * 2.5) : 0;
+        const activePartners = new Set(userDocs.filter(d => d.claimedBy || d.assignedNgoId).map(d => typeof d.claimedBy === 'object' ? (d.claimedBy?.name || d.claimedBy?.organization || d.claimedBy?._id) : (d.claimedBy || d.assignedNgoId))).size;
+        
+        const foodTypeBreakdown = {};
+        userDocs.forEach(d => {
+          if (d) {
+            const rawType = String(d.foodType || 'Other').trim();
+            const type = rawType ? rawType.charAt(0).toUpperCase() + rawType.slice(1).toLowerCase() : 'Other';
+            foodTypeBreakdown[type] = (foodTypeBreakdown[type] || 0) + 1;
+          }
+        });
+
+        const now = new Date();
+        let efficiencyDays = [];
+        for (let i = 6; i >= 0; i--) {
+          const dStart = new Date(now.getFullYear(), now.getMonth(), now.getDate() - i);
+          const dEnd = new Date(now.getFullYear(), now.getMonth(), now.getDate() - i + 1);
+          const dayDonations = userDocs.filter(d => {
+            const dt = new Date(d.createdAt || 0);
+            return dt >= dStart && dt < dEnd;
+          });
+          const dayClaimed = dayDonations.filter(d => ['Accepted', 'Completed', 'claimed', 'completed', 'Delivered'].includes(d.status));
+          const eff = dayDonations.length > 0 ? Math.round((dayClaimed.length / dayDonations.length) * 100) : 0;
+          efficiencyDays.push(eff);
+        }
+
+        const liveFeed = userDocs.slice(0, 5).map(d => ({
+          ...d,
+          _id: d.id || d._id,
+          donor: {
+            name: d.donorName || 'Donor',
+            organization: d.donorName || 'Donor',
+            address: d.pickupAddress || ''
+          }
+        }));
+
         return {
           data: {
             totalDonations,
-            totalMeals,
+            totalMeals: Math.round(totalMealsSaved),
+            totalMealsSaved: Math.round(totalMealsSaved),
             activeMissions,
+            redistributionRate,
+            activePartners,
             wastePreventedKg,
-            co2PreventedKg,
-            ngosHelped,
+            co2Offset,
+            co2PreventedKg: co2Offset,
+            treesPlanted,
+            carMilesSaved,
+            ngosHelped: activePartners,
+            foodTypeBreakdown,
+            efficiencyDays,
+            liveFeed,
+            scope: 'personal'
           }
         };
       }
@@ -167,22 +223,38 @@ const api = {
       if (segments[1] === 'public-stats') {
         const totalMealsSaved = docs.reduce((acc, d) => {
           const match = String(d.quantity || '').match(/(\d+(\.\d+)?)/);
-          return acc + (match ? parseFloat(match[0]) * 2.5 : 5);
+          return acc + (match ? parseFloat(match[0]) : 0);
         }, 0);
-        const totalClaimed = docs.filter(d => d.status === 'claimed' || d.status === 'completed').length;
-        const redistributionRate = docs.length > 0 ? Math.round((totalClaimed / docs.length) * 100) : 100;
+        const totalClaimed = docs.filter(d => ['claimed', 'completed', 'Accepted', 'Completed', 'Delivered'].includes(d.status)).length;
+        const redistributionRate = docs.length > 0 ? Math.round((totalClaimed / docs.length) * 100) : 0;
         const usersSnap = await getDocs(collection(db, 'users'));
         const activePartners = usersSnap.docs.length;
         const wasteKg = parseFloat((totalMealsSaved * 0.4).toFixed(1));
         const co2Offset = parseFloat((wasteKg * 2.8).toFixed(1));
-        const treesPlanted = Math.round(co2Offset / 20);
-        const carMilesSaved = Math.round(co2Offset * 2.5);
+        const treesPlanted = co2Offset > 0 ? Math.round(co2Offset / 22) : 0;
+        const carMilesSaved = co2Offset > 0 ? Math.round(co2Offset * 2.5) : 0;
         const foodTypeBreakdown = {};
         docs.forEach(d => {
           const type = (d.foodType || 'Other').toLowerCase();
-          foodTypeBreakdown[type] = (foodTypeBreakdown[type] || 0) + 1;
+          const formattedType = type ? type.charAt(0).toUpperCase() + type.slice(1) : 'Other';
+          foodTypeBreakdown[formattedType] = (foodTypeBreakdown[formattedType] || 0) + 1;
         });
-        const liveFeed = docs.filter(d => d.status === 'available').slice(0, 5);
+        
+        const now = new Date();
+        let efficiencyDays = [];
+        for (let i = 6; i >= 0; i--) {
+          const dStart = new Date(now.getFullYear(), now.getMonth(), now.getDate() - i);
+          const dEnd = new Date(now.getFullYear(), now.getMonth(), now.getDate() - i + 1);
+          const dayDonations = docs.filter(d => {
+            const dt = new Date(d.createdAt || 0);
+            return dt >= dStart && dt < dEnd;
+          });
+          const dayClaimed = dayDonations.filter(d => ['Accepted', 'Completed', 'claimed', 'completed', 'Delivered'].includes(d.status));
+          const eff = dayDonations.length > 0 ? Math.round((dayClaimed.length / dayDonations.length) * 100) : 0;
+          efficiencyDays.push(eff);
+        }
+
+        const liveFeed = docs.filter(d => ['available', 'Pending', 'pending'].includes(d.status)).slice(0, 5);
         return {
           data: {
             totalMealsSaved: Math.round(totalMealsSaved),
@@ -191,9 +263,10 @@ const api = {
             co2Offset,
             treesPlanted,
             carMilesSaved,
-            efficiencyDays: [85, 90, 88, 92, 95, 91, 94],
+            efficiencyDays,
             foodTypeBreakdown,
-            liveFeed
+            liveFeed,
+            scope: 'global'
           }
         };
       }
@@ -345,6 +418,41 @@ const api = {
           }
         }
 
+        let routingFields = {};
+        try {
+          const fetchUsersTask = getDocs(collection(db, 'users'));
+          const timeoutTask = new Promise((_, reject) => setTimeout(() => reject(new Error('Users fetch timeout')), 4000));
+          const usersSnap = await Promise.race([fetchUsersTask, timeoutTask]);
+          const allUsers = usersSnap.docs.map(d => ({ id: d.id, _id: d.id, ...d.data() }));
+          const tempDoc = {
+            latitude: payload.latitude ? Number(payload.latitude) : 17.4129,
+            longitude: payload.longitude ? Number(payload.longitude) : 78.4452,
+            foodType: payload.foodType ? String(payload.foodType).toLowerCase() : 'produce'
+          };
+          routingFields = initializeExclusiveRouting(tempDoc, allUsers);
+          console.log('[SUBMIT ROUTING]', {
+            routingStage: routingFields.routingStage,
+            assignedNgoId: routingFields.assignedNgoId,
+            recommendedNgoName: routingFields.recommendedNgoName,
+            matchScore: routingFields.matchScore,
+            distanceKm: routingFields.distanceKm
+          });
+        } catch (visErr) {
+          console.warn('Exclusive routing calculation warning, using fallback routing:', visErr);
+          const now = new Date();
+          routingFields = {
+            routingStage: 'OPEN',
+            visibilityStage: 'ALL',
+            assignedNgoId: '',
+            recommendedNgoName: 'All Eligible Partners',
+            matchScore: 0,
+            routingStartedAt: toFirestoreTimestamp(now),
+            routingExpiresAt: null,
+            rejectedNgoIds: [],
+            notifiedNgoIds: []
+          };
+        }
+
         const defaultFields = {
           status: payload.status || 'Pending',
           assignedNgoId: '',
@@ -353,10 +461,11 @@ const api = {
           completedAt: null,
           updatedAt: new Date().toISOString(),
           createdAt: new Date().toISOString(),
+          ...routingFields,
           ...donorInfo,
         };
 
-        const merged = { ...defaultFields, ...payload };
+        const merged = { ...payload, ...defaultFields, ...donorInfo, ...routingFields };
         const sanitized = {};
         Object.keys(merged).forEach((key) => {
           if (merged[key] !== undefined) {
@@ -364,23 +473,27 @@ const api = {
           }
         });
 
+        if (sanitized.imageUrl && (sanitized.imageUrl.startsWith('data:image/') || sanitized.imageUrl.length > 2048)) {
+          console.warn('[FIRESTORE SANITIZER WARN] Base64 string detected for imageUrl. Stripping base64 string.');
+          sanitized.imageUrl = '';
+        }
+
+        console.log('[DIAGNOSTIC 9.1] Writing donation document to Cloud Firestore...');
         const colRef = collection(db, 'donations');
         const docRef = await addDoc(colRef, sanitized);
 
-        // Create notification in Firestore
-        try {
-          await addDoc(collection(db, 'notifications'), {
-            userId: 'all',
-            title: 'New Donation Created',
-            message: `${sanitized.donorName || 'A donor'} created a new surplus donation: "${sanitized.title || 'Food Listing'}" (${sanitized.quantity || ''})`,
-            type: 'info',
-            donationId: docRef.id,
-            isRead: false,
-            createdAt: new Date().toISOString()
-          });
-        } catch (e) {
-          console.warn('Failed to create notification on donation creation:', e);
-        }
+        console.log('[DIAGNOSTIC 10] Firestore donation created successfully:', docRef.id);
+
+        // Non-blocking background notification dispatch
+        addDoc(collection(db, 'notifications'), {
+          userId: 'all',
+          title: 'New Donation Created',
+          message: `${sanitized.donorName || 'A donor'} created a new surplus donation: "${sanitized.title || 'Food Listing'}" (${sanitized.quantity || ''})`,
+          type: 'info',
+          donationId: docRef.id,
+          isRead: false,
+          createdAt: new Date().toISOString()
+        }).catch((e) => console.warn('Non-blocking notification dispatch warning:', e));
 
         return { data: { id: docRef.id, _id: docRef.id, ...sanitized } };
       } catch (err) {
@@ -474,26 +587,64 @@ const api = {
 
       if (action === 'claim') {
         const user = auth.currentUser;
+        if (!user) throw new Error('Not authenticated');
+
         let ngoInfo = {};
-        if (user) {
-          const userDoc = await getDoc(doc(db, 'users', user.uid));
-          const ud = userDoc.exists() ? userDoc.data() : {};
-          ngoInfo = {
-            claimedBy: {
-              _id: user.uid,
-              id: user.uid,
-              name: ud.name || 'NGO Partner',
-              email: ud.email || '',
-              organization: ud.organization || 'Charity Partner'
-            },
-            assignedNgoId: user.uid,
-            assignedNgoName: ud.name || 'NGO Partner',
-            acceptedAt: new Date().toISOString()
-          };
+        const userDoc = await getDoc(doc(db, 'users', user.uid));
+        const ud = userDoc.exists() ? userDoc.data() : {};
+        ngoInfo = {
+          claimedBy: {
+            _id: user.uid,
+            id: user.uid,
+            name: ud.name || 'NGO Partner',
+            email: ud.email || '',
+            organization: ud.organization || 'Charity Partner'
+          },
+          assignedNgoId: user.uid,
+          assignedNgoName: ud.name || 'NGO Partner',
+          acceptedNgoId: user.uid,
+          acceptedAt: new Date().toISOString()
+        };
+
+        let updatedData = null;
+        try {
+          await runTransaction(db, async (transaction) => {
+            const donationSnap = await transaction.get(docRef);
+            if (!donationSnap.exists()) {
+              throw new Error('Donation listing not found');
+            }
+            const data = donationSnap.data();
+            const norm = String(data.status || '').toLowerCase();
+            const isPending = ['available', 'pending', 'posted', 'ai verified', 'unclaimed', 'created', 'new', 'unassigned'].includes(norm);
+            if (!isPending) {
+              throw new Error('Donation already accepted by another NGO.');
+            }
+
+            const updates = {
+              status: 'Accepted',
+              ...ngoInfo,
+              nextExpansionAt: null,
+              updatedAt: new Date().toISOString()
+            };
+            transaction.update(docRef, updates);
+            updatedData = { id: docId, _id: docId, ...data, ...updates };
+          });
+        } catch (txErr) {
+          if (txErr.message.includes('already accepted')) {
+            throw new Error('Donation already accepted by another NGO.');
+          }
+          console.warn('[TRANSACTION WARN] Firestore transaction fallback:', txErr.message);
+          const currentSnap = await getDoc(docRef);
+          if (!currentSnap.exists()) throw new Error('Donation listing not found');
+          const data = currentSnap.data();
+          const norm = String(data.status || '').toLowerCase();
+          if (!['available', 'pending', 'posted', 'ai verified', 'unclaimed'].includes(norm)) {
+            throw new Error('Donation already accepted by another NGO.');
+          }
+          const updates = { status: 'Accepted', ...ngoInfo, nextExpansionAt: null, updatedAt: new Date().toISOString() };
+          await updateDoc(docRef, updates);
+          updatedData = { id: docId, _id: docId, ...data, ...updates };
         }
-        await updateDoc(docRef, { status: 'claimed', ...ngoInfo, updatedAt: new Date().toISOString() });
-        const updated = await getDoc(docRef);
-        const updatedData = updated.data() || {};
 
         // Write notification to Firestore
         try {
@@ -511,22 +662,51 @@ const api = {
           console.error('Failed to create claim notification:', e);
         }
 
-        return { data: { id: docId, _id: docId, status: 'claimed', ...updatedData } };
+        return { data: { id: docId, _id: docId, status: 'Accepted', ...updatedData } };
       }
 
       if (action === 'reject') {
+        const user = auth.currentUser;
+        const currentUserId = user ? user.uid : (localStorage.getItem('foodshare_uid') || '');
+
         const preSnap = await getDoc(docRef);
         const preData = preSnap.data() || {};
+        const existingRejected = (preData.rejectedNgoIds || []).map(String);
+        const updatedRejected = Array.from(new Set([...existingRejected, currentUserId]));
 
-        await updateDoc(docRef, {
+        const currentStage = (preData.visibilityStage || 'ALL').toUpperCase();
+        const nearbyNgoIds = (preData.nearbyNgoIds || []).map(String);
+        const expandedNgoIds = (preData.expandedNgoIds || []).map(String);
+
+        let targetStage = currentStage;
+        let targetRadius = preData.visibilityRadiusKm || 5;
+        let targetNextExp = preData.nextExpansionAt;
+
+        if (currentStage === 'NEARBY' && nearbyNgoIds.length > 0 && nearbyNgoIds.every(id => updatedRejected.includes(id))) {
+          targetStage = 'EXPANDED';
+          targetRadius = VISIBILITY_CONFIG.EXPANDED_RADIUS_KM;
+          targetNextExp = toFirestoreTimestamp(new Date(Date.now() + VISIBILITY_CONFIG.EXPANDED_WAIT_MINUTES * 60 * 1000));
+        } else if (currentStage === 'EXPANDED' && (nearbyNgoIds.length + expandedNgoIds.length) > 0 && [...nearbyNgoIds, ...expandedNgoIds].every(id => updatedRejected.includes(id))) {
+          targetStage = 'ALL';
+          targetRadius = 999999;
+          targetNextExp = null;
+        }
+
+        const updates = {
           status: 'Pending',
           claimedBy: null,
           assignedNgoId: '',
           assignedNgoName: '',
           acceptedAt: null,
+          rejectedNgoIds: updatedRejected,
+          visibilityStage: targetStage,
+          visibilityRadiusKm: targetRadius,
+          nextExpansionAt: targetNextExp,
           rejectedAt: new Date().toISOString(),
           updatedAt: new Date().toISOString()
-        });
+        };
+
+        await updateDoc(docRef, updates);
         const updated = await getDoc(docRef);
 
         // Write notification to Firestore
@@ -657,28 +837,19 @@ const api = {
                               (nUserId === 'admin' && userRole === 'admin');
 
             const readBy = Array.isArray(data.readBy) ? data.readBy.map(String) : [];
-            const alreadyRead = (nUserId === currentUserId)
-              ? !!(data.isRead || data.read || readBy.includes(currentUserId))
-              : readBy.includes(currentUserId);
+            const alreadyRead = !!(data.isRead || data.read || readBy.includes(currentUserId));
 
             if (isForUser && !alreadyRead) {
               const docRef = doc(db, 'notifications', docSnap.id);
               const nowIso = new Date().toISOString();
               const updatedReadBy = Array.from(new Set([...readBy, currentUserId]));
-              if (nUserId === currentUserId) {
-                await updateDoc(docRef, {
-                  isRead: true,
-                  read: true,
-                  readAt: nowIso,
-                  updatedAt: nowIso,
-                  readBy: updatedReadBy
-                });
-              } else {
-                await updateDoc(docRef, {
-                  readBy: updatedReadBy,
-                  updatedAt: nowIso
-                });
-              }
+              await updateDoc(docRef, {
+                isRead: true,
+                read: true,
+                readAt: nowIso,
+                updatedAt: nowIso,
+                readBy: updatedReadBy
+              });
             }
           });
 
@@ -726,20 +897,13 @@ const api = {
             const data = docSnap.data();
             const readBy = Array.isArray(data.readBy) ? data.readBy : [];
             const nowIso = new Date().toISOString();
-            if (data.userId === currentUserId) {
-              await updateDoc(docRef, {
-                isRead: true,
-                read: true,
-                readAt: nowIso,
-                updatedAt: nowIso,
-                readBy: Array.from(new Set([...readBy, currentUserId]))
-              });
-            } else {
-              await updateDoc(docRef, {
-                readBy: Array.from(new Set([...readBy, currentUserId])),
-                updatedAt: nowIso
-              });
-            }
+            await updateDoc(docRef, {
+              isRead: true,
+              read: true,
+              readAt: nowIso,
+              updatedAt: nowIso,
+              readBy: Array.from(new Set([...readBy, currentUserId]))
+            });
           }
         } catch (e) {
           console.error('Error updating single notification in Firestore:', e);
@@ -783,38 +947,184 @@ const api = {
     return { data: {} };
   },
 
-  // File upload helper with fast timeout fallback
-  uploadImage: async (file, folder = 'images') => {
+  // File upload helper: Compresses image client-side & uploads directly to Firebase Storage
+  uploadImage: async (file, folder = 'food-donations') => {
     if (!file) return { data: { url: '' } };
 
-    const readFileAsDataUrl = (file) => new Promise((resolve) => {
+    // Check user authentication
+    const currentUser = auth.currentUser;
+    console.log('[UPLOAD AUTH CHECK]', { isAuthenticated: !!currentUser, uid: currentUser?.uid || 'NONE' });
+
+    if (!currentUser) {
+      console.warn('[UPLOAD AUTH WARN] User is unauthenticated. Please sign in before uploading images.');
+    }
+
+    // 1. Client-side compression & resizing (Max 1280px, 0.75 JPEG quality)
+    let fileToUpload = file;
+    try {
+      console.log('[UPLOAD] compression started', { name: file.name, sizeKB: Math.round(file.size / 1024) });
+      fileToUpload = await compressImage(file, 1280, 1280, 0.75);
+      console.log('[UPLOAD] compression completed', { compressedSizeKB: Math.round(fileToUpload.size / 1024) });
+    } catch (compressErr) {
+      console.warn('[UPLOAD WARN] Client-side image compression warning:', compressErr);
+    }
+
+    // 2. Primary Backend Server Upload Architecture (/api/upload)
+    console.log('[UPLOAD] Uploading compressed food image via Backend API (/api/upload)...');
+    const readFileAsBase64 = (f) => new Promise((resolve, reject) => {
       const reader = new FileReader();
-      reader.onloadend = () => resolve(reader.result);
-      reader.onerror = () => resolve('');
-      reader.readAsDataURL(file);
+      reader.onload = () => resolve(reader.result);
+      reader.onerror = (err) => reject(err);
+      reader.readAsDataURL(f);
     });
 
-    const timeoutPromise = new Promise((resolve) => {
-      setTimeout(async () => {
-        const fallbackUrl = await readFileAsDataUrl(file);
-        resolve({ data: { url: fallbackUrl } });
-      }, 3000);
-    });
+    try {
+      const base64Data = await readFileAsBase64(fileToUpload);
+      const token = currentUser ? await currentUser.getIdToken().catch(() => '') : '';
+      const authToken = token || localStorage.getItem('foodshare_token') || '';
+      const headers = {
+        'Content-Type': 'application/json',
+        ...(authToken ? { 'Authorization': `Bearer ${authToken}` } : {})
+      };
 
-    const uploadPromise = (async () => {
-      try {
-        const storageRef = ref(storage, `${folder}/${Date.now()}_${file.name}`);
-        const snapshot = await uploadBytes(storageRef, file);
-        const downloadURL = await getDownloadURL(snapshot.ref);
-        return { data: { url: downloadURL } };
-      } catch (err) {
-        console.warn('Image upload failed, using local data URL:', err);
-        const fallbackUrl = await readFileAsDataUrl(file);
-        return { data: { url: fallbackUrl } };
+      // Determine production host API URL vs dev origin
+      const viteApiUrl = import.meta.env.VITE_API_URL;
+      const windowOrigin = typeof window !== 'undefined' ? window.location.origin : '';
+      
+      let uploadEndpoint = '/api/upload';
+      if (viteApiUrl) {
+        uploadEndpoint = `${viteApiUrl.replace(/\/$/, '')}/api/upload`;
+      } else if (windowOrigin && !windowOrigin.includes('localhost') && !windowOrigin.includes('127.0.0.1')) {
+        uploadEndpoint = `${windowOrigin}/api/upload`;
+      } else {
+        uploadEndpoint = 'http://localhost:5000/api/upload';
       }
-    })();
 
-    return Promise.race([uploadPromise, timeoutPromise]);
+      console.log('[UPLOAD API ENDPOINT]', { uploadEndpoint });
+
+      let res = null;
+      try {
+        res = await fetch('/api/upload', {
+          method: 'POST',
+          headers,
+          body: JSON.stringify({ imageBase64: base64Data, filename: fileToUpload.name })
+        });
+      } catch {
+        res = await fetch(uploadEndpoint, {
+          method: 'POST',
+          headers,
+          body: JSON.stringify({ imageBase64: base64Data, filename: fileToUpload.name })
+        });
+      }
+
+      if (!res || !res.ok) {
+        throw new Error(`Server returned HTTP ${res?.status || 'Error'}`);
+      }
+
+      const resData = await res.json();
+      const serverUrl = resData.data?.url || resData.url;
+
+      if (!serverUrl || typeof serverUrl !== 'string' || !serverUrl.startsWith('http')) {
+        throw new Error('Invalid URL returned from upload server.');
+      }
+
+      console.log('[UPLOAD SUCCESS VIA BACKEND API]', { serverUrl });
+      return { data: { url: serverUrl }, url: serverUrl };
+    } catch (backendUploadErr) {
+      console.error('[UPLOAD FAIL] Backend API image upload failed:', backendUploadErr);
+      throw new Error(backendUploadErr.message || 'Food image upload failed. Please try again.');
+    }
+  },
+
+  // Food Freshness AI Analysis endpoint integration
+  // Food Freshness AI Analysis endpoint integration
+  analyzeFreshness: async (file, isRetry = false) => {
+    if (!file || typeof file !== 'object') {
+      throw new Error('Please select a valid JPG, PNG, or WEBP food image file.');
+    }
+
+    const readFileAsBase64 = (f) => new Promise((resolve, reject) => {
+      const reader = new FileReader();
+      reader.onload = () => {
+        if (!reader.result || typeof reader.result !== 'string') {
+          reject(new Error('Failed to encode image data.'));
+        } else {
+          resolve(reader.result);
+        }
+      };
+      reader.onerror = (err) => reject(err || new Error('FileReader error during image encoding.'));
+      reader.readAsDataURL(f);
+    });
+
+    const imageBase64 = await readFileAsBase64(file);
+    const filename = file.name || 'food_photo.jpg';
+    const mimeType = file.type || 'image/jpeg';
+
+    if (!imageBase64 || typeof imageBase64 !== 'string' || !imageBase64.startsWith('data:image/')) {
+      throw new Error('Please upload a valid JPG, PNG, or WEBP food image.');
+    }
+
+    const currentUser = auth.currentUser;
+    const token = currentUser ? await currentUser.getIdToken().catch(() => '') : '';
+    const authToken = token || localStorage.getItem('foodshare_token') || '';
+    const headers = {
+      'Content-Type': 'application/json',
+      ...(authToken ? { 'Authorization': `Bearer ${authToken}` } : {})
+    };
+
+    let res = null;
+    let fetchError = null;
+
+    try {
+      res = await fetch('/api/freshness/analyze', {
+        method: 'POST',
+        headers,
+        body: JSON.stringify({ imageBase64, filename, mimeType })
+      });
+      // Fall back if proxy returns Bad Gateway (502), Gateway Timeout (504), Service Unavailable (503), or Not Found (404)
+      if (res && !res.ok && [502, 503, 504, 404].includes(res.status)) {
+        console.warn(`[AI Freshness API] Proxy returned HTTP ${res.status}. Falling back to http://localhost:5000/api/freshness/analyze...`);
+        res = await fetch('http://localhost:5000/api/freshness/analyze', {
+          method: 'POST',
+          headers,
+          body: JSON.stringify({ imageBase64, filename, mimeType })
+        });
+      }
+    } catch (err) {
+      console.warn('[AI Freshness API] Primary fetch to /api/freshness/analyze failed:', err);
+      fetchError = err;
+      try {
+        res = await fetch('http://localhost:5000/api/freshness/analyze', {
+          method: 'POST',
+          headers,
+          body: JSON.stringify({ imageBase64, filename, mimeType })
+        });
+      } catch (directErr) {
+        fetchError = directErr;
+      }
+    }
+
+    // Controlled automatic single retry if server returned 5xx or connection glitch occurred
+    if ((!res || !res.ok || res.status >= 500) && !isRetry) {
+      console.warn('[AI Freshness API] First request encountered connection/server glitch. Executing controlled auto-retry...');
+      await new Promise((resolve) => setTimeout(resolve, 600));
+      return api.analyzeFreshness(file, true);
+    }
+
+    if (!res || !res.ok) {
+      const errData = await res?.json().catch(() => ({})) || {};
+      const errMsg = errData.message || errData.error || fetchError?.message || `Server returned HTTP ${res?.status || 'Error'}`;
+      console.error('[AI Freshness API Error] HTTP status:', res?.status, 'Error data:', errData, 'Fetch error:', fetchError);
+      throw new Error(errMsg);
+    }
+
+    const data = await res.json();
+    if (!data || typeof data.isFood !== 'boolean' || typeof data.confidence !== 'number') {
+      console.error('[AI Freshness API Error] Invalid payload structure:', data);
+      throw new Error('Invalid response structure received from freshness analysis service.');
+    }
+
+    return { data };
   },
 
   // ----------------------------------------------------

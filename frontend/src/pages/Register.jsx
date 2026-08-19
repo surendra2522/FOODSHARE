@@ -1,4 +1,4 @@
-import React, { useState } from 'react';
+﻿import React, { useState } from 'react';
 import { useNavigate, Link } from 'react-router-dom';
 import { useAuth } from '../context/AuthContext';
 import { useToast } from '../context/ToastContext';
@@ -87,7 +87,7 @@ export default function Register() {
       setTimeout(() => {
         setLoading(false);
         if (selectedRole === 'admin') navigate('/admin/dashboard');
-        else if (selectedRole === 'charity') navigate('/ngo-dashboard');
+        else if ((selectedRole === 'charity' || selectedRole === 'ngo')) navigate('/ngo-dashboard');
         else navigate('/dashboard');
       }, 800);
     } else {
@@ -249,7 +249,7 @@ export default function Register() {
             </div>
             
             {/* Organization (NGO Partner only) */}
-            {selectedRole === 'charity' && (
+            {(selectedRole === 'charity' || selectedRole === 'ngo') && (
               <div className="flex flex-col gap-1.5 animate-fade-in">
                 <label htmlFor="organization" className="text-xs font-bold text-slate-500 uppercase tracking-wider">
                   Organization Name <span className="text-slate-400 font-normal normal-case">(Optional)</span>
@@ -409,3 +409,4 @@ export default function Register() {
     </div>
   );
 }
+
